@@ -1,0 +1,148 @@
+{
+  "enabled": {
+    "description": "启用网页正文抓取",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后不再向大模型暴露 web_fetch 工具，临时停用时可直接关闭，不必卸载插件。"
+  },
+  "proxy_url": {
+    "description": "代理服务器地址",
+    "type": "string",
+    "default": "",
+    "hint": "留空表示按系统环境变量或直连访问；国内网络环境下如需抓取海外网页（如 Wikipedia、GitHub、文档站），可填写本地代理地址，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890。"
+  },
+  "proxy_bypass_domains": {
+    "description": "直连域名列表（不走代理）",
+    "type": "list",
+    "default": [
+      ".cn",
+      "bilibili.com",
+      "douban.com",
+      "zhihu.com",
+      "baidu.com",
+      "qq.com",
+      "163.com",
+      "weibo.com",
+      "gitee.com",
+      "csdn.net",
+      "juejin.cn"
+    ],
+    "items": {
+      "type": "string"
+    },
+    "hint": "填写了代理地址时，命中这些域名及其子域名的网页仍会直连，访问国内网站更快，也能避免被国内站点识别为海外出口 IP 而拦截。填 .cn 会匹配所有 .cn 后缀域名。"
+  },
+  "timeout_sec": {
+    "description": "默认抓取超时（秒）",
+    "type": "float",
+    "default": 15.0,
+    "slider": {
+      "min": 5,
+      "max": 60,
+      "step": 1
+    },
+    "hint": "单次 HTTP 请求与云端提取的默认超时时间。默认 15 秒兼顾响应速度与稳定性；经常抓取慢速海外站点可适当调至 20–30 秒。"
+  },
+  "default_max_chars": {
+    "description": "单页返回字符上限",
+    "type": "int",
+    "default": 8000,
+    "slider": {
+      "min": 1000,
+      "max": 30000,
+      "step": 500
+    },
+    "hint": "每次调用 web_fetch 默认最多返回给模型的正文字符数。遇到长文章不会硬丢失内容，工具会提示模型传入 offset 参数分页续读后续段落。"
+  },
+  "hard_max_chars": {
+    "description": "单次调用最大字符保护上限",
+    "type": "int",
+    "default": 24000,
+    "slider": {
+      "min": 2000,
+      "max": 60000,
+      "step": 1000
+    },
+    "hint": "即使模型主动传入很大的 max_chars，单次返回也不会超过此上限，防止极端大页面一次性撑爆上下文或浪费大量 Token。"
+  },
+  "max_download_mb": {
+    "description": "单页最大下载体积（MB）",
+    "type": "float",
+    "default": 5.0,
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    },
+    "hint": "下载网页原始内容时的流式体积保护上限。超过该大小的页面或大文件会被安全截断/拒绝，防止占用过多内存。"
+  },
+  "cache_ttl_sec": {
+    "description": "网页正文缓存时长（秒）",
+    "type": "int",
+    "default": 600,
+    "slider": {
+      "min": 0,
+      "max": 3600,
+      "step": 60
+    },
+    "hint": "同一网页在缓存有效期内使用 offset 分页续读时无需重复联网下载，毫秒级返回。设为 0 表示关闭缓存，默认 600 秒（10 分钟）。"
+  },
+  "cache_max_entries": {
+    "description": "最多缓存的网页数量",
+    "type": "int",
+    "default": 64,
+    "slider": {
+      "min": 8,
+      "max": 256,
+      "step": 8
+    },
+    "hint": "内存中最多保留多少篇已抓取网页的正文（按最近最少使用自动淘汰），默认 64 篇，内存占用极低。"
+  },
+  "tavily_fallback_enabled": {
+    "description": "启用 Tavily Extract 云端兜底",
+    "type": "bool",
+    "default": true,
+    "hint": "当 Tier 1 普通抓取遇到连接失败、空壳页面或普通访问受限时，自动使用 Tavily Extract 提取 Markdown 正文。若下方密钥留空，插件会自动尝试复用 AstrBot 核心配置里的 websearch_tavily_key。"
+  },
+  "tavily_api_key": {
+    "description": "Tavily API Key（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空即可自动复用 AstrBot 核心配置中已填写的 Tavily 搜索密钥；如果想单独使用其他密钥，可填在此处（会覆盖核心密钥）。"
+  },
+  "playwright_fallback_enabled": {
+    "description": "启用无头浏览器 SPA 兜底",
+    "type": "bool",
+    "default": false,
+    "hint": "仅当网页是纯前端 JS 渲染空壳（例如页面源码只有空的 <div id=\"root\"></div>）或模型显式要求 render_js=true 时，按需启动无头 Playwright 渲染并屏蔽图片/字体/音视频。需本机已安装 playwright 与 Chromium 内核；遇到验证码页面时绝不会用浏览器绕过。"
+  },
+  "playwright_timeout_sec": {
+    "description": "无头浏览器渲染超时（秒）",
+    "type": "float",
+    "default": 20.0,
+    "slider": {
+      "min": 5,
+      "max": 60,
+      "step": 5
+    },
+    "hint": "触发无头浏览器渲染时的最大等待时间，默认 20 秒，避免慢速脚本长期阻塞。"
+  },
+  "allowed_domains": {
+    "description": "域名白名单（留空表示不限制）",
+    "type": "list",
+    "default": [],
+    "items": {
+      "type": "string"
+    },
+    "hint": "留空表示允许访问所有公网域名；填写后仅允许抓取名单内的域名及其子域名（例如填写 docs.python.org 会放行该域名及其子域名）。"
+  },
+  "blocked_domains": {
+    "description": "域名黑名单",
+    "type": "list",
+    "default": [],
+    "items": {
+      "type": "string"
+    },
+    "hint": "始终禁止抓取的域名及其子域名（优先级高于白名单）。内网 IP、本机回环地址与非 http/https 协议已被内置 SSRF 防护强制拦截，无需手动加入。"
+  }
+}

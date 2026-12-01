@@ -1,0 +1,18 @@
+name: astrbot_plugin_web_fetch
+display_name: 网页正文抓取
+short_desc: 高可用、防 SSRF、支持代理分流与分页续读的三层网页正文抓取插件。
+desc: |
+  为 AstrBot 机器人提供单一极简、低噪声的网页阅读工具 `web_fetch`，采用三层递进抓取与纯净 Markdown 提取架构：
+
+  【核心能力】
+  1. 严格 SSRF 安全防护：仅放行 http/https 协议，禁用内嵌凭据，并在首次请求与每一次重定向跳转前校验域名规则与 DNS 解析结果，拦截环回地址、局域网私网、链路本地与 IPv6 内网地址。
+  2. 三层高可用抓取流水线：
+     - Tier 1（极速直抓）：异步 httpx（支持按域名自动区分直连与代理），流式限流防内存暴涨，提取纯净 Markdown 正文；
+     - Tier 2（云端兜底）：可选调用 Tavily Extract（留空时自动复用 AstrBot 核心已配置的 websearch_tavily_key）；
+     - Tier 3（SPA 无头渲染）：仅在遇到纯前端空壳（如 React/Vue 异步渲染页）时按需启用无头 Playwright，并屏蔽图片/字体/音视频以节省内存与时间。
+  3. 合规反爬边界：遇到 Cloudflare Turnstile、reCAPTCHA、hCaptcha 或登录墙时立即停止并如实告知，绝不尝试绕过验证码。
+  4. 短时缓存与分页续读：内置按规范化 URL 索引的短时 LRU 缓存，支持 offset + max_chars 精确分页，既不截断丢失长文，也不浪费上下文 Token。
+author: JosephTian876
+repo: https://github.com/JosephTian876/astrbot_plugin_web_fetch
+version: 0.1.0
+astrbot_version: ">=4.16"

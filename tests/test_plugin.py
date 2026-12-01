@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -88,8 +90,9 @@ def test_conf_schema_and_metadata_are_valid_chinese_files() -> None:
     assert any("proxy_url" in w for w in warnings)
 
 
-def _load_plugin_main_module():
+def _load_plugin_main_module(root_dir: str):
     """Import main.py as a package module against the real AstrBot v4 runtime."""
+    os.environ.setdefault("ASTRBOT_ROOT", root_dir)
     if ASTRBOT_APP_DIR.exists() and str(ASTRBOT_APP_DIR) not in sys.path:
         sys.path.insert(0, str(ASTRBOT_APP_DIR))
     if not importlib.util.find_spec("astrbot"):
@@ -103,7 +106,12 @@ def _load_plugin_main_module():
 
 
 async def test_astrbot_v4_plugin_invariants_and_end_to_end_tool_call() -> None:
-    main_mod = _load_plugin_main_module()
+    with tempfile.TemporaryDirectory(prefix="webfetch_astrbot_") as temp_root:
+        await _run_astrbot_v4_integration(temp_root)
+
+
+async def _run_astrbot_v4_integration(temp_root: str) -> None:
+    main_mod = _load_plugin_main_module(temp_root)
     from astrbot.core.agent.tool import FunctionTool
     from astrbot.core.provider.func_tool_manager import SUPPORTED_TYPES
     from astrbot.core.provider.register import llm_tools

@@ -157,6 +157,35 @@ def test_domain_allowlist_and_denylist_precedence() -> None:
     assert lookalike.value.reason_code == "not_in_allowlist"
 
 
+@pytest.mark.parametrize(
+    "backslash_url",
+    [
+        "http://localhost\\.example.com/",
+        "http://127.0.0.1\\foo",
+        "https://169.254.169.254\\.example.com/latest/meta-data/",
+        "http://example.com\\@127.0.0.1/",
+        "https://sub\\example.com/page",
+    ],
+)
+async def test_backslash_host_parser_differential_is_blocked_even_with_allowlist_and_proxy(
+    backslash_url: str,
+) -> None:
+    async def nxdomain_dns(host: str, port: int) -> list[str]:
+        raise OSError("NXDOMAIN")
+
+    guard = URLSecurityGuard(
+        allowed_domains=("example.com",),
+        dns_resolver=nxdomain_dns,
+    )
+    with pytest.raises(SecurityBlockedError) as exc_info:
+        guard.validate_syntax_and_policy(backslash_url)
+    assert exc_info.value.reason_code == "invalid_hostname"
+
+    with pytest.raises(SecurityBlockedError) as req_exc:
+        await guard.validate_for_request(backslash_url, via_proxy=True)
+    assert req_exc.value.reason_code == "invalid_hostname"
+
+
 async def test_dns_resolution_blocks_private_and_mixed_answers() -> None:
     async def resolver(host: str, port: int) -> list[str]:
         mapping = {

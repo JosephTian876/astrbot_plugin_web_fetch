@@ -61,6 +61,11 @@ class ValidatedURL:
 def normalize_hostname(hostname: str) -> str:
     """Lowercase, strip IPv6 brackets and trailing dot, and IDNA-normalize."""
     cleaned = hostname.strip()
+    if "\\" in cleaned:
+        raise SecurityBlockedError(
+            f"拒绝访问：域名包含非法反斜杠字符（{hostname!r}）。",
+            reason_code="invalid_hostname",
+        )
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
     cleaned = cleaned.rstrip(".").lower()
@@ -290,6 +295,13 @@ class URLSecurityGuard:
                 f"拒绝访问：仅允许 http/https 协议，已拦截 {scheme or '空'} 协议。",
                 url=url,
                 reason_code="disallowed_scheme",
+            )
+
+        if "\\" in parsed.netloc:
+            raise SecurityBlockedError(
+                "拒绝访问：URL 主机部分包含非法反斜杠字符（防解析差异 SSRF）。",
+                url=url,
+                reason_code="invalid_hostname",
             )
 
         if parsed.username is not None or parsed.password is not None:

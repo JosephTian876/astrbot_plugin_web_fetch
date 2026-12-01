@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import importlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urljoin
 
+import httpcore
 import httpx
 
 from .config import Settings
@@ -36,7 +39,15 @@ from .pagination import (
     normalize_cache_url,
     slice_content,
 )
-from .security import DNSResolver, URLSecurityGuard, default_dns_resolver, domain_matches
+from .security import (
+    DNSResolver,
+    URLSecurityGuard,
+    default_dns_resolver,
+    domain_matches,
+    is_ip_blocked,
+    normalize_hostname,
+    parse_ip_literal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +70,135 @@ _DEFAULT_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
     "Cache-Control": "no-cache",
 }
+
+
+_PINNED_DNS_TARGETS: ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = (
+    ContextVar("web_fetch_pinned_dns_targets", default=None)
+)
+
+
+class _SSRFPinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """httpcore backend that dials pre-validated pinned IPs to prevent DNS rebinding.
+
+    ``httpcore`` passes ``origin.host`` to ``connect_tcp`` and separately passes
+    ``origin.host`` to ``stream.start_tls(server_hostname=...)`` and the HTTP
+    ``Host`` header. Connecting directly to the pinned IP eliminates the TOCTOU
+    DNS-rebinding window while preserving TLS SNI and certificate verification.
+    """
+
+    def __init__(
+        self,
+        *,
+        dns_resolver: DNSResolver,
+        inner: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._dns_resolver = dns_resolver
+        if inner is not None:
+            self._inner = inner
+        else:
+            from httpcore._backends.auto import AutoBackend
+
+            self._inner = AutoBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        norm_host = normalize_hostname(host)
+        pinned_map = _PINNED_DNS_TARGETS.get()
+        pinned_ips = pinned_map.get((norm_host, port)) if pinned_map else None
+
+        if pinned_ips:
+            candidate_ips = pinned_ips
+        else:
+            # Defense-in-depth fallback if connect_tcp is invoked without a pinned entry.
+            literal = parse_ip_literal(norm_host)
+            if literal is not None:
+                candidate_ips = (str(literal),)
+            else:
+                try:
+                    resolved = await self._dns_resolver(norm_host, port)
+                except OSError as exc:
+                    raise SecurityBlockedError(
+                        f"无法解析目标域名 {norm_host} 的 DNS 记录（{exc}）。",
+                        reason_code="dns_failed",
+                    ) from exc
+                if not resolved:
+                    raise SecurityBlockedError(
+                        f"目标域名 {norm_host} 未返回任何可用 IP 地址。",
+                        reason_code="dns_empty",
+                    )
+                candidate_ips = tuple(resolved)
+
+        for ip_str in candidate_ips:
+            blocked, reason = is_ip_blocked(ip_str, allow_benchmark_fake_ip=False)
+            if blocked:
+                raise SecurityBlockedError(
+                    f"拒绝访问：连接层 SSRF 校验拦截了受限 IP 地址 — {reason}。",
+                    reason_code="blocked_dns_ip",
+                )
+
+        last_exc: Exception | None = None
+        for ip_str in candidate_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    host=ip_str,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise SecurityBlockedError(
+            "拒绝访问：禁止通过本机 Unix 套接字建立连接。",
+            reason_code="unix_socket_blocked",
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _SSRFPinnedHTTPTransport(httpx.AsyncHTTPTransport):
+    """Direct ``httpx`` async transport backed by ``_SSRFPinnedNetworkBackend``."""
+
+    def __init__(
+        self,
+        *,
+        dns_resolver: DNSResolver,
+        limits: httpx.Limits,
+        trust_env: bool = False,
+        inner_backend: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        super().__init__(limits=limits, trust_env=trust_env)
+        ssl_context = httpx.create_ssl_context(verify=True, trust_env=trust_env)
+        pinned_backend = _SSRFPinnedNetworkBackend(
+            dns_resolver=dns_resolver,
+            inner=inner_backend,
+        )
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=True,
+            http2=False,
+            network_backend=pinned_backend,
+        )
 
 
 @dataclass(frozen=True)
@@ -94,10 +234,13 @@ class WebFetchService:
         direct_client: httpx.AsyncClient | None = None,
         proxy_client: httpx.AsyncClient | None = None,
         playwright_runner: PlaywrightRunner | None = None,
+        inner_network_backend: httpcore.AsyncNetworkBackend | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._clock = clock
+        self._dns_resolver = dns_resolver
+        self._inner_network_backend = inner_network_backend
         self._guard = URLSecurityGuard(
             allowed_domains=settings.allowed_domains,
             blocked_domains=settings.blocked_domains,
@@ -136,6 +279,10 @@ class WebFetchService:
 
     def _get_client(self, *, via_proxy: bool) -> httpx.AsyncClient:
         """Lazily initialize and return the appropriate shared ``httpx.AsyncClient``."""
+        limits = httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=10,
+        )
         if via_proxy and self._settings.proxy_url:
             if self._proxy_client is None:
                 self._proxy_client = httpx.AsyncClient(
@@ -143,25 +290,26 @@ class WebFetchService:
                     follow_redirects=False,
                     trust_env=False,
                     timeout=httpx.Timeout(self._settings.timeout_sec),
-                    limits=httpx.Limits(
-                        max_connections=20,
-                        max_keepalive_connections=10,
-                    ),
+                    limits=limits,
                     headers=dict(_DEFAULT_HEADERS),
                 )
             return self._proxy_client
 
         if self._direct_client is None:
+            trust_env = not bool(self._settings.proxy_url)
+            transport = _SSRFPinnedHTTPTransport(
+                dns_resolver=self._dns_resolver,
+                limits=limits,
+                trust_env=trust_env,
+                inner_backend=self._inner_network_backend,
+            )
             self._direct_client = httpx.AsyncClient(
+                transport=transport,
                 follow_redirects=False,
                 # When an explicit proxy_url is configured, bypass domains MUST go
                 # strictly direct rather than picking up ambient env proxy vars.
-                trust_env=(not bool(self._settings.proxy_url)),
+                trust_env=trust_env,
                 timeout=httpx.Timeout(self._settings.timeout_sec),
-                limits=httpx.Limits(
-                    max_connections=20,
-                    max_keepalive_connections=10,
-                ),
                 headers=dict(_DEFAULT_HEADERS),
             )
         return self._direct_client
@@ -219,12 +367,15 @@ class WebFetchService:
 
         attempts: list[str] = []
 
-        # Explicit render_js=True path: jump directly to Tier 3 when enabled.
+        # Explicit render_js=True path: pre-resolve & SSRF-validate any server-side
+        # 3xx redirect chain BEFORE launching Playwright (Chromium follows 3xx
+        # internally before page.route fires on redirect targets).
         if render_js and self._settings.playwright_fallback_enabled:
-            via_proxy = self.should_use_proxy(precheck.hostname)
-            await self._guard.validate_for_request(precheck.url, via_proxy=via_proxy)
+            resolved_url, via_proxy = await self._preflight_validate_redirects(
+                precheck.url
+            )
             doc = await self._fetch_tier3_playwright(
-                precheck.url,
+                resolved_url,
                 via_proxy=via_proxy,
             )
             self._store_cache(normalized_key_url, doc, is_js=True)
@@ -313,6 +464,94 @@ class WebFetchService:
     # Tier 1: Fast Proxy-Aware httpx + Manual Redirect Validation
     # ------------------------------------------------------------------
 
+    async def _preflight_validate_redirects(self, start_url: str) -> tuple[str, bool]:
+        """Resolve and SSRF-validate server-side 3xx hops before invoking Playwright.
+
+        Reads status & headers only (no body download) so redirect-to-localhost
+        or metadata blind SSRF is blocked before Chromium ever navigates.
+        """
+        current_url = start_url
+        via_proxy = False
+        hops = 0
+
+        while True:
+            syntax = self._guard.validate_syntax_and_policy(current_url)
+            via_proxy = self.should_use_proxy(syntax.hostname)
+            validated = await self._guard.validate_for_request(
+                current_url, via_proxy=via_proxy
+            )
+            client = self._get_client(via_proxy=via_proxy)
+            pin_token = (
+                _PINNED_DNS_TARGETS.set(
+                    {(validated.hostname, validated.port): validated.resolved_ips}
+                )
+                if (not via_proxy and validated.resolved_ips)
+                else None
+            )
+            try:
+                async with client.stream("GET", current_url) as response:
+                    status = response.status_code
+                    if status in _REDIRECT_STATUS_CODES:
+                        location = response.headers.get("location", "").strip()
+                        if not location:
+                            return current_url, via_proxy
+                        hops += 1
+                        if hops > self._settings.max_redirects:
+                            raise FetchFailedError(
+                                f"抓取网页失败：重定向次数超过上限（{self._settings.max_redirects} 次）",
+                                url=current_url,
+                            )
+                        current_url = urljoin(current_url, location)
+                        continue
+
+                    headers_dict = dict(response.headers)
+                    media_type, _ = parse_media_type(
+                        headers_dict.get("content-type", "")
+                    )
+                    if is_unsupported_media_type(media_type):
+                        raise UnsupportedContentError(
+                            f"该链接指向非网页文本资源（Content-Type: {media_type}），"
+                            "不支持作为网页正文抓取。",
+                            url=current_url,
+                            content_type=media_type,
+                        )
+                    challenge = detect_challenge(
+                        status_code=status,
+                        headers=headers_dict,
+                        html="",
+                        extracted_text="",
+                        requested_url=start_url,
+                        final_url=current_url,
+                    )
+                    if challenge is not None:
+                        raise ChallengeBlockedError(
+                            format_challenge_notice(current_url, challenge),
+                            url=current_url,
+                            challenge_type=challenge.challenge_type,
+                            status_code=status,
+                        )
+                    return current_url, via_proxy
+            except (
+                SecurityBlockedError,
+                ChallengeBlockedError,
+                UnsupportedContentError,
+                FetchFailedError,
+            ):
+                raise
+            except httpx.HTTPError as exc:
+                # Current URL already passed SSRF validation; if a site drops
+                # non-browser HTTP preflight handshakes, let Playwright attempt
+                # the validated URL directly.
+                logger.debug(
+                    "[web_fetch] Playwright 预检跳过（%s）：%s",
+                    type(exc).__name__,
+                    current_url,
+                )
+                return current_url, via_proxy
+            finally:
+                if pin_token is not None:
+                    _PINNED_DNS_TARGETS.reset(pin_token)
+
     async def _fetch_tier1_httpx(self, start_url: str) -> _Tier1Outcome:
         current_url = start_url
         used_proxy = False
@@ -323,46 +562,57 @@ class WebFetchService:
                 syntax = self._guard.validate_syntax_and_policy(current_url)
                 via_proxy = self.should_use_proxy(syntax.hostname)
                 used_proxy = via_proxy
-                await self._guard.validate_for_request(
+                validated = await self._guard.validate_for_request(
                     current_url, via_proxy=via_proxy
                 )
 
                 client = self._get_client(via_proxy=via_proxy)
-                async with client.stream("GET", current_url) as response:
-                    status = response.status_code
-
-                    if status in _REDIRECT_STATUS_CODES:
-                        location = response.headers.get("location", "").strip()
-                        if not location:
-                            return _Tier1Outcome(
-                                final_url=current_url,
-                                error_reason=f"HTTP {status} 重定向缺少 Location 头",
-                                allow_fallback=True,
-                            )
-                        hops += 1
-                        if hops > self._settings.max_redirects:
-                            return _Tier1Outcome(
-                                final_url=current_url,
-                                error_reason=f"重定向次数超过上限（{self._settings.max_redirects} 次）",
-                                allow_fallback=False,
-                            )
-                        current_url = urljoin(current_url, location)
-                        continue
-
-                    media_type, header_charset = parse_media_type(
-                        response.headers.get("content-type", "")
+                pin_token = (
+                    _PINNED_DNS_TARGETS.set(
+                        {(validated.hostname, validated.port): validated.resolved_ips}
                     )
-                    if is_unsupported_media_type(media_type):
-                        raise UnsupportedContentError(
-                            f"该链接指向非网页文本资源（Content-Type: {media_type}），"
-                            "不支持作为网页正文抓取。",
-                            url=current_url,
-                            content_type=media_type,
-                        )
+                    if (not via_proxy and validated.resolved_ips)
+                    else None
+                )
+                try:
+                    async with client.stream("GET", current_url) as response:
+                        status = response.status_code
 
-                    raw_bytes = await self._read_bounded_stream(response)
-                    headers_dict = dict(response.headers)
-                    break
+                        if status in _REDIRECT_STATUS_CODES:
+                            location = response.headers.get("location", "").strip()
+                            if not location:
+                                return _Tier1Outcome(
+                                    final_url=current_url,
+                                    error_reason=f"HTTP {status} 重定向缺少 Location 头",
+                                    allow_fallback=True,
+                                )
+                            hops += 1
+                            if hops > self._settings.max_redirects:
+                                return _Tier1Outcome(
+                                    final_url=current_url,
+                                    error_reason=f"重定向次数超过上限（{self._settings.max_redirects} 次）",
+                                    allow_fallback=False,
+                                )
+                            current_url = urljoin(current_url, location)
+                            continue
+
+                        media_type, header_charset = parse_media_type(
+                            response.headers.get("content-type", "")
+                        )
+                        if is_unsupported_media_type(media_type):
+                            raise UnsupportedContentError(
+                                f"该链接指向非网页文本资源（Content-Type: {media_type}），"
+                                "不支持作为网页正文抓取。",
+                                url=current_url,
+                                content_type=media_type,
+                            )
+
+                        raw_bytes = await self._read_bounded_stream(response)
+                        headers_dict = dict(response.headers)
+                        break
+                finally:
+                    if pin_token is not None:
+                        _PINNED_DNS_TARGETS.reset(pin_token)
 
         except (SecurityBlockedError, UnsupportedContentError, ChallengeBlockedError):
             raise

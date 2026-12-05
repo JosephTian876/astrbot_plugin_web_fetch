@@ -15,6 +15,7 @@ AstrBot 框架独立测试与复用。
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -62,9 +63,12 @@ def _coerce_optional_int(value: Any) -> int | None:
     if isinstance(value, int):
         return value
     try:
-        return int(float(value))
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(parsed):
+        return None
+    return int(parsed)
 
 
 def _mask_proxy_for_log(proxy_url: str) -> str:
@@ -136,8 +140,7 @@ class WebFetchPlugin(Star):
             return
 
         tool.parameters = copy.deepcopy(TOOL_PARAMETERS_SCHEMA)
-        if not self.settings.enabled:
-            tool.active = False
+        tool.active = bool(self.settings.enabled)
 
     async def terminate(self) -> None:
         """插件卸载或重载时优雅释放 HTTP 连接池与缓存。"""

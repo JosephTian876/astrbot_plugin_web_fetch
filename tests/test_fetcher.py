@@ -537,3 +537,104 @@ async def test_render_js_true_follows_safe_public_3xx_and_passes_final_url_to_pl
         assert "SPA 成功" in out
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("raw_proxy", "expected"),
+    [
+        ("socks5h://127.0.0.1:7890", "socks5://127.0.0.1:7890"),
+        ("SOCKS5H://user:pass@127.0.0.1:1080", "socks5://user:pass@127.0.0.1:1080"),
+        ("socks5://127.0.0.1:7890", "socks5://127.0.0.1:7890"),
+        ("http://127.0.0.1:7890", "http://127.0.0.1:7890"),
+    ],
+)
+def test_normalize_playwright_proxy_url(raw_proxy: str, expected: str) -> None:
+    from core.fetcher import _normalize_playwright_proxy_url
+
+    assert _normalize_playwright_proxy_url(raw_proxy) == expected
+
+
+async def test_default_playwright_runner_normalizes_socks5h_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    captured_launch_kwargs: dict[str, object] = {}
+
+    class _FakePage:
+        url = "https://example.com/spa"
+
+        async def route(self, _pattern: str, _handler: object) -> None:
+            return None
+
+        async def goto(self, _url: str, **_kwargs: object) -> None:
+            return None
+
+        async def wait_for_load_state(self, _state: str, **_kwargs: object) -> None:
+            return None
+
+        async def title(self) -> str:
+            return "Proxy SPA"
+
+        async def content(self) -> str:
+            return "<html><body><article><p>rendered</p></article></body></html>"
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeContext:
+        async def new_page(self) -> _FakePage:
+            return _FakePage()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def new_context(self, **_kwargs: object) -> _FakeContext:
+            return _FakeContext()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        async def launch(self, **kwargs: object) -> _FakeBrowser:
+            captured_launch_kwargs.update(kwargs)
+            return _FakeBrowser()
+
+    class _FakeAsyncPlaywright:
+        async def __aenter__(self) -> SimpleNamespace:
+            return SimpleNamespace(chromium=_FakeChromium())
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    fake_pw_mod = SimpleNamespace(async_playwright=lambda: _FakeAsyncPlaywright())
+    real_import = importlib.import_module
+
+    def fake_import(name: str, package: str | None = None):
+        if name == "playwright.async_api":
+            return fake_pw_mod
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+
+    service = WebFetchService(
+        Settings(
+            proxy_url="socks5h://127.0.0.1:7890",
+            proxy_bypass_domains=("baidu.com",),
+            playwright_fallback_enabled=True,
+        ),
+        dns_resolver=_public_dns,
+    )
+    try:
+        res = await service._default_playwright_runner(
+            "https://example.com/spa", via_proxy=True
+        )
+        assert res.title == "Proxy SPA"
+        proxy_cfg = captured_launch_kwargs.get("proxy")
+        assert isinstance(proxy_cfg, dict)
+        assert proxy_cfg["server"] == "socks5://127.0.0.1:7890"
+        assert "baidu.com" in proxy_cfg["bypass"]
+    finally:
+        await service.aclose()

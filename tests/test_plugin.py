@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from core.config import parse_settings, validate_settings
+from core.config import parse_float, parse_int, parse_settings, validate_settings
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _ENV_ASTRBOT_APP_DIR = os.environ.get("ASTRBOT_APP_DIR", "").strip()
@@ -58,6 +58,27 @@ def test_parse_settings_strict_bools_clamping_and_host_tavily_reuse() -> None:
     override = parse_settings({"tavily_api_key": "tvly-plugin-own"}, host_config=host_cfg)
     assert override.tavily_api_keys == ("tvly-plugin-own",)
     assert override.tavily_key_source == "plugin"
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["inf", "-inf", "Infinity", "-Infinity", "nan", "NaN", "1e400", float("inf"), float("-inf"), float("nan")],
+)
+def test_parse_int_and_float_reject_non_finite_values(bad_value: object) -> None:
+    assert parse_int(bad_value, 42, minimum=0, maximum=100) == 42
+    assert parse_float(bad_value, 15.0, minimum=2.0, maximum=120.0) == 15.0
+    settings = parse_settings(
+        {
+            "timeout_sec": bad_value,
+            "default_max_chars": bad_value,
+            "hard_max_chars": bad_value,
+            "cache_ttl_sec": bad_value,
+        }
+    )
+    assert settings.timeout_sec == 15.0
+    assert settings.default_max_chars == 8000
+    assert settings.hard_max_chars == 24000
+    assert settings.cache_ttl_sec == 600
 
 
 def test_conf_schema_and_metadata_are_valid_chinese_files() -> None:
@@ -209,6 +230,17 @@ async def _run_astrbot_v4_integration(temp_root: str) -> None:
             "http://alice:secretpass@127.0.0.1:7890"
         )
 
+        # Non-finite LLM numeric arguments safely fall back without raising.
+        for bad_num in ("inf", "-inf", "nan", "1e400", float("inf"), float("nan")):
+            assert main_mod._coerce_optional_int(bad_num) is None
+        non_finite_res = await plugin.web_fetch(
+            event=SimpleNamespace(),  # type: ignore[arg-type]
+            url="https://example.com/hello",
+            max_chars="inf",  # type: ignore[arg-type]
+            offset="nan",  # type: ignore[arg-type]
+        )
+        assert "标题：测试页" in non_finite_res
+
         # Disabled plugin deactivates tool cleanly and returns friendly message.
         disabled_plugin = cls(fake_context, config={"enabled": False})
         await disabled_plugin.initialize()
@@ -219,6 +251,12 @@ async def _run_astrbot_v4_integration(temp_root: str) -> None:
         )
         assert "已停用" in disabled_res
         await disabled_plugin.terminate()
+
+        # Re-enabling plugin restores tool.active = True on initialize().
+        reenabled_plugin = cls(fake_context, config={"enabled": True})
+        await reenabled_plugin.initialize()
+        assert llm_tools.get_func(main_mod.TOOL_NAME).active is True
+        await reenabled_plugin.terminate()
     finally:
         await mock_client.aclose()
         await plugin.terminate()

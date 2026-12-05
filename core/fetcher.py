@@ -77,6 +77,13 @@ _PINNED_DNS_TARGETS: ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] =
 )
 
 
+def _normalize_playwright_proxy_url(proxy_url: str) -> str:
+    """Normalize ``socks5h://`` proxy URLs to ``socks5://`` for Playwright/Chromium."""
+    if proxy_url.lower().startswith("socks5h://"):
+        return "socks5://" + proxy_url[len("socks5h://") :]
+    return proxy_url
+
+
 class _SSRFPinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """httpcore backend that dials pre-validated pinned IPs to prevent DNS rebinding.
 
@@ -886,7 +893,9 @@ class WebFetchService:
             ],
         }
         if via_proxy and self._settings.proxy_url:
-            proxy_cfg: dict[str, str] = {"server": self._settings.proxy_url}
+            proxy_cfg: dict[str, str] = {
+                "server": _normalize_playwright_proxy_url(self._settings.proxy_url)
+            }
             if self._settings.proxy_bypass_domains:
                 bypass_tokens: list[str] = []
                 for pat in self._settings.proxy_bypass_domains:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -50,7 +51,7 @@ def parse_float(value: Any, default: float, *, minimum: float, maximum: float) -
         parsed = float(value)
     except (TypeError, ValueError):
         return default
-    if parsed != parsed:  # NaN
+    if not math.isfinite(parsed):
         return default
     return max(minimum, min(maximum, parsed))
 
@@ -60,10 +61,12 @@ def parse_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or value is None:
         return default
     try:
-        parsed = int(float(value))
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
-    return max(minimum, min(maximum, parsed))
+    if not math.isfinite(parsed):
+        return default
+    return max(minimum, min(maximum, int(parsed)))
 
 
 def parse_domain_list(value: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:

@@ -66,9 +66,15 @@ _BOILERPLATE_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DISPLAY_NONE_RE = re.compile(r"display\s*:\s*none", re.IGNORECASE)
+_VISIBILITY_HIDDEN_RE = re.compile(r"visibility\s*:\s*hidden", re.IGNORECASE)
 _HIDDEN_STYLE_RE = re.compile(
     r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE
 )
+_JS_REVEALED_CONTENT_IDS = frozenset({"js_content"})
+_JS_REVEALED_CONTENT_CLASSES = frozenset({"rich_media_content"})
+_MD_ATX_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*$")
+_MD_INLINE_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 
 # Empty SPA root elements like <div id="root"></div> or <div id="__next"> </div>
 _EMPTY_SPA_ROOT_RE = re.compile(
@@ -562,28 +568,104 @@ class _StdlibMarkdownParser(HTMLParser):
             self._out.append(text)
 
 
+def extract_markdown_title(markdown: str) -> str:
+    """Extract a clean page title from the first Markdown heading outside fenced code blocks."""
+    if not markdown:
+        return ""
+    in_fence = False
+    fallback_h2 = ""
+    lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for idx, raw_line in enumerate(lines[:80]):
+        line = raw_line.strip()
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line:
+            continue
+        match = _MD_ATX_HEADING_RE.match(line)
+        if match:
+            level = len(match.group(1))
+            heading = _MD_INLINE_LINK_RE.sub(r"\1", match.group(2)).strip(" *_`")
+            heading = _MULTI_SPACE_RE.sub(" ", heading).strip()
+            if heading:
+                if level == 1:
+                    return heading[:200]
+                if not fallback_h2:
+                    fallback_h2 = heading[:200]
+            continue
+        if idx + 1 < len(lines):
+            nxt = lines[idx + 1].strip()
+            if len(nxt) >= 3 and set(nxt) == {"="}:
+                heading = _MD_INLINE_LINK_RE.sub(r"\1", line).strip(" *_`")
+                heading = _MULTI_SPACE_RE.sub(" ", heading).strip()
+                if heading:
+                    return heading[:200]
+    return fallback_h2
+
+
+def _is_js_revealed_article_container(tag: Tag) -> bool:
+    """Return True for known JS-revealed article containers such as WeChat ``#js_content``."""
+    tag_id = str(tag.get("id") or "").strip().lower()
+    if tag_id in _JS_REVEALED_CONTENT_IDS:
+        return True
+    classes = tag.get("class") or []
+    if isinstance(classes, str):
+        class_tokens = {tok.strip().lower() for tok in classes.split() if tok.strip()}
+    else:
+        class_tokens = {str(tok).strip().lower() for tok in classes if tok}
+    return bool(class_tokens & _JS_REVEALED_CONTENT_CLASSES)
+
+
 def _has_boilerplate_marker(tag: Tag) -> bool:
-    """Conservatively check whether a non-primary container looks like boilerplate."""
+    """Conservatively check whether a non-primary container looks like boilerplate.
+
+    Short-circuits expensive descendant scans until a rule actually matches, and
+    protects JS-revealed real content containers (e.g., WeChat ``<div id="js_content"
+    style="visibility: hidden;">``) from accidental deletion.
+    """
     if tag.name in {"html", "body", "main", "article"}:
         return False
-    if tag.find(["article", "main"]) is not None:
+    if _is_js_revealed_article_container(tag):
+        return False
+
+    def _protects_primary_descendant() -> bool:
+        if tag.find(["article", "main"]) is not None:
+            return True
+        if tag.find(id="js_content") is not None:
+            return True
         return False
 
     role = str(tag.get("role") or "").lower()
     if role in {"navigation", "banner", "contentinfo", "complementary", "dialog"}:
-        return True
+        return not _protects_primary_descendant()
 
     if tag.has_attr("hidden") or str(tag.get("aria-hidden") or "").lower() == "true":
+        if _protects_primary_descendant():
+            return False
+        if len(tag.get_text(" ", strip=True)) >= 600:
+            return False
         return True
 
     style = str(tag.get("style") or "")
     if style and _HIDDEN_STYLE_RE.search(style):
+        if _protects_primary_descendant():
+            return False
+        text_len = len(tag.get_text(" ", strip=True))
+        if _VISIBILITY_HIDDEN_RE.search(style) and not _DISPLAY_NONE_RE.search(style):
+            # Pages like WeChat Official Accounts render real articles inside
+            # visibility:hidden containers until JS reveals them on load.
+            if text_len >= 160:
+                return False
+        elif text_len >= 600 and len(tag.find_all(["p", "section"], limit=3)) >= 2:
+            return False
         return True
 
     classes = tag.get("class") or []
     class_str = " ".join(classes) if isinstance(classes, list) else str(classes)
     ident = f"{tag.get('id') or ''} {class_str}".strip()
     if ident and _BOILERPLATE_TOKEN_RE.search(ident):
+        if _protects_primary_descendant():
+            return False
         # Protect real content blocks that happen to contain a boilerplate word in class.
         text_len = len(tag.get_text(" ", strip=True))
         if text_len < 1200:
@@ -593,6 +675,10 @@ def _has_boilerplate_marker(tag: Tag) -> bool:
 
 def _select_main_container(soup: BeautifulSoup) -> Tag:
     """Pick the primary readable content container using lightweight readability scoring."""
+    wechat_node = soup.find(id="js_content")
+    if wechat_node is not None and len(wechat_node.get_text(" ", strip=True)) >= 120:
+        return wechat_node
+
     articles = [
         node for node in soup.find_all("article") if len(node.get_text(" ", strip=True)) >= 160
     ]
@@ -653,6 +739,10 @@ def _extract_with_bs4(html: str, base_url: str = "") -> ExtractedDocument:
     og_title = soup.find("meta", attrs={"property": "og:title"})
     if og_title and og_title.get("content"):
         title = str(og_title["content"]).strip()
+    if not title:
+        wechat_title = soup.find(id="activity-name")
+        if wechat_title:
+            title = wechat_title.get_text(" ", strip=True)
     if not title and soup.title and soup.title.string:
         title = str(soup.title.string).strip()
     if not title:
@@ -798,7 +888,15 @@ def extract_by_content_type(
     """Dispatch extraction by response media type (HTML, plain text, Markdown, JSON, XML)."""
     mt = (media_type or "text/html").lower().strip()
 
-    if mt in {"text/plain", "text/markdown", "text/x-markdown"}:
+    if mt in {"text/markdown", "text/x-markdown"}:
+        cleaned = _clean_markdown(raw_text)
+        return ExtractedDocument(
+            title=extract_markdown_title(cleaned),
+            markdown=cleaned,
+            engine="markdown",
+        )
+
+    if mt == "text/plain":
         return ExtractedDocument(
             title="",
             markdown=_clean_markdown(raw_text),

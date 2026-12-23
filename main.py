@@ -21,15 +21,29 @@ from urllib.parse import urlsplit
 
 from astrbot.api import AstrBotConfig, logger as astrbot_logger
 from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 
 from .core.config import Settings, parse_bool, parse_settings, validate_settings
 from .core.errors import WebFetchError
 from .core.fetcher import WebFetchService
 
-__all__ = ["WebFetchPlugin", "TOOL_NAME", "TOOL_PARAMETERS_SCHEMA"]
+__all__ = [
+    "WebFetchPlugin",
+    "TOOL_NAME",
+    "TOOL_PARAMETERS_SCHEMA",
+    "REDUNDANT_BUILTIN_FETCH_TOOLS",
+]
 
 TOOL_NAME = "web_fetch"
+REDUNDANT_BUILTIN_FETCH_TOOLS: frozenset[str] = frozenset(
+    {
+        "deepseek_fetch_web_page",
+        "tavily_extract_web_page",
+        "firecrawl_extract_web_page",
+        "exa_get_contents",
+    }
+)
 
 # 仅使用 AstrBot func_tool_manager.SUPPORTED_TYPES 中的类型（不写 integer）。
 TOOL_PARAMETERS_SCHEMA: dict[str, Any] = {
@@ -37,7 +51,7 @@ TOOL_PARAMETERS_SCHEMA: dict[str, Any] = {
     "properties": {
         "url": {
             "type": "string",
-            "description": "必填。要抓取的公网 http 或 https 网页完整链接。",
+            "description": "必填。要阅读的公网 http 或 https 网页完整链接（含搜索结果链接、微信公众号文章、文档站等）。",
         },
         "max_chars": {
             "type": "number",
@@ -45,11 +59,11 @@ TOOL_PARAMETERS_SCHEMA: dict[str, Any] = {
         },
         "offset": {
             "type": "number",
-            "description": "可选。分页续读的起始字符偏移量，默认 0；续读长文时填入上次工具返回的 offset。",
+            "description": "可选。无损分页续读的起始字符偏移量，默认 0；续读长文时填入上次工具返回的 offset，毫秒级命中缓存不丢失内容。",
         },
         "render_js": {
             "type": "boolean",
-            "description": "可选。是否强制启用无头浏览器渲染动态 JS 页面（SPA），默认 false；普通静态网页无需开启。",
+            "description": "可选。仅在纯前端 JS 动态页面（SPA）需要浏览器渲染时设为 true，默认 false；若环境未装无头浏览器会自动优雅降级为 HTTP/云端抓取。",
         },
     },
     "required": ["url"],
@@ -149,6 +163,22 @@ class WebFetchPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             astrbot_logger.warning("[web_fetch] 关闭 HTTP 客户端时出错（已忽略）：%r", exc)
 
+    @filter.on_llm_request(priority=100000)
+    async def suppress_redundant_fetch_tools(
+        self,
+        event: AstrMessageEvent,
+        req: ProviderRequest,
+    ) -> None:
+        """Deterministically hide redundant builtin fetch tools while preserving search tools."""
+        _ = event
+        if not self.settings.enabled or not self.settings.suppress_redundant_builtin_fetch_tools:
+            return
+        toolset = getattr(req, "func_tool", None)
+        if toolset is None or not callable(getattr(toolset, "remove_tool", None)):
+            return
+        for tool_name in REDUNDANT_BUILTIN_FETCH_TOOLS:
+            toolset.remove_tool(tool_name)
+
     @filter.llm_tool(name=TOOL_NAME)
     async def web_fetch(
         self,
@@ -158,17 +188,18 @@ class WebFetchPlugin(Star):
         offset: int = 0,
         render_js: bool = False,
     ) -> str:
-        """抓取指定公网 HTTP/HTTPS 网页并提取干净的 Markdown 正文，支持长文分页续读。
+        """首选的公网只读网页全文阅读工具：提取干净 Markdown 正文，支持无损分页、缓存加速与防截断。
 
-        适用于阅读文章、技术文档、百科、新闻或公告链接。若提示还有后续内容，
-        请保持 url 不变并传入提示中的 offset 值继续读取下一段；遇到验证码或登录墙时
-        会如实说明无法自动读取。
+        阅读用户发送的链接或联网搜索（如 web_search_deepseek）返回的结果页面时请优先使用本工具。
+        内置国内外代理分流、原生 Markdown 直出、微信公众号正文提取与 SSRF 安全护栏；
+        遇到长文不会硬截断丢失信息，请保持 url 不变并传入返回的 offset 即可毫秒级命中缓存无损续读；
+        遇到验证码或登录墙时会如实说明，绝不越权或绕过。
 
         Args:
-            url(string): 必填。要抓取的公网 http 或 https 网页完整链接。
+            url(string): 必填。要阅读的公网 http 或 https 网页完整链接。
             max_chars(number): 可选。单次最多返回的字符数，默认采用插件配置（8000）。
-            offset(number): 可选。分页续读的起始字符偏移量，默认 0；续读长文时填入上次返回的 offset。
-            render_js(boolean): 可选。是否强制启用无头浏览器渲染动态 JS 页面（SPA），默认 false。
+            offset(number): 可选。无损分页续读的起始字符偏移量，默认 0；续读长文时填入上次返回的 offset。
+            render_js(boolean): 可选。仅在纯前端 JS 动态页面（SPA）需要无头渲染时开启，默认 false；环境无 Playwright 时自动降级。
         """
         _ = event  # Unused directly; kept for AstrBot llm_tool calling convention.
         if not self.settings.enabled:

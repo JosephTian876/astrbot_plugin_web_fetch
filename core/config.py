@@ -136,6 +136,7 @@ class Settings:
     playwright_timeout_sec: float = 20.0
     allowed_domains: tuple[str, ...] = ()
     blocked_domains: tuple[str, ...] = ()
+    suppress_redundant_builtin_fetch_tools: bool = False
     max_redirects: int = 5
     min_content_chars: int = 160
     playwright_max_concurrency: int = 2
@@ -202,6 +203,9 @@ def parse_settings(
 
     allowed_domains = parse_domain_list(cfg.get("allowed_domains"), ())
     blocked_domains = parse_domain_list(cfg.get("blocked_domains"), ())
+    suppress_redundant_builtin_fetch_tools = parse_bool(
+        cfg.get("suppress_redundant_builtin_fetch_tools"), False
+    )
 
     return Settings(
         enabled=enabled,
@@ -220,6 +224,7 @@ def parse_settings(
         playwright_timeout_sec=playwright_timeout_sec,
         allowed_domains=allowed_domains,
         blocked_domains=blocked_domains,
+        suppress_redundant_builtin_fetch_tools=suppress_redundant_builtin_fetch_tools,
     )
 
 

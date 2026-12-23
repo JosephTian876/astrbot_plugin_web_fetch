@@ -144,5 +144,11 @@
       "type": "string"
     },
     "hint": "始终禁止抓取的域名及其子域名（优先级高于白名单）。内网 IP、本机回环地址与非 http/https 协议已被内置 SSRF 防护强制拦截，无需手动加入。"
+  },
+  "suppress_redundant_builtin_fetch_tools": {
+    "description": "隐藏 AstrBot 内置重复抓页工具（保留联网搜索）",
+    "type": "bool",
+    "default": false,
+    "hint": "当 AstrBot 核心开启 DeepSeek / Tavily 等联网搜索时，会附带注册 deepseek_fetch_web_page 等同名读页工具并可能顶替本插件。开启本项后，会在每次请求中静态隐藏重复的内置读页工具，同时完整保留 web_search_deepseek 等搜索工具，统一由支持无损分页、缓存与防 SSRF 的 web_fetch 承接网页阅读并节省工具 Schema Token。"
   }
 }

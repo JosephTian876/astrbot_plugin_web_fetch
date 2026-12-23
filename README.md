@@ -76,6 +76,20 @@ flowchart TD
 | `playwright_timeout_sec` | 无头浏览器渲染超时（秒） | `20.0` | Tier 3 渲染等待超时 |
 | `allowed_domains` | 域名白名单 | `[]` | 留空不限制；填写后仅放行列表内域名及子域名 |
 | `blocked_domains` | 域名黑名单 | `[]` | 始终拦截的域名及子域名（优先级高于白名单） |
+| `suppress_redundant_builtin_fetch_tools` | 隐藏内置重复抓页工具 | `false` | 开启后每轮静态隐藏 `deepseek_fetch_web_page` 等重复读页工具，同时完整保留 `web_search_deepseek` 搜索工具与 KV-Cache 稳定前缀 |
+
+---
+
+## 避免 `deepseek_fetch_web_page` 顶替 `web_fetch`（不丢失 `web_search_deepseek`）
+
+当 AstrBot 核心开启 `web_search: true` 且 `websearch_provider: "deepseek"` 时，核心会同时注入 `web_search_deepseek` 与 `deepseek_fetch_web_page`，且 `web_search_deepseek` 描述中会引导模型去调 `deepseek_fetch_web_page`（无分页、无缓存、无长度防截断、无 SSRF 策略控制）。
+
+推荐通过以下**任一方式**让 `web_search_deepseek`（搜索）+ `web_fetch`（读页）优雅分工，**绝不丢失联网搜索**：
+
+1. **插件一键静态去重（推荐，零改 AstrBot 核心代码）**：在 `astrbot_plugin_web_fetch` 配置中开启 **`suppress_redundant_builtin_fetch_tools = true`**。插件会在每次 `on_llm_request` 中**确定性静态移除**重复的内置读页工具（`deepseek_fetch_web_page`、`tavily_extract_web_page`、`firecrawl_extract_web_page`、`exa_get_contents`），**完整保留 `web_search_deepseek`**，既节省每轮 Tool Schema Token，又保证工具列表每轮恒定、完全兼容 KV-Cache。
+2. **宿主/陪伴插件工具白名单收口**：若在下游插件（如 `private_companion`）中维护精简工具白名单，可放行 `web_search_deepseek` 与 `web_fetch` 并显式排除 `deepseek_fetch_web_page`。
+
+> **安全边界提醒**：本插件严格定位为**无状态公网只读阅读工具**，遇到登录墙或验证码时只会如实回报，**绝不**自动回退至管理员专属已登录浏览器（如 `admin_only` 的 `bsk_browser`），防止越权与间接提示词注入泄露登录态。
 
 ---
 

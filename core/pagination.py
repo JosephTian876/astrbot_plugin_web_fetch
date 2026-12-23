@@ -44,6 +44,7 @@ class CachedDocument:
     source_tier: str
     content_type: str = "text/html"
     fetched_at: float = 0.0
+    notice: str = ""
 
 
 class TTLLRUCache:
@@ -185,6 +186,8 @@ def format_paginated_response(
         f"链接：{doc.final_url}",
         f"抓取通道：{source_label}",
     ]
+    if doc.notice.strip():
+        header_lines.append(f"说明：{doc.notice.strip()}")
 
     if page.out_of_range:
         header_lines.append(

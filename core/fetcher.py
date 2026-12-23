@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 from contextvars import ContextVar
 import importlib
+import importlib.util
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urljoin
 
@@ -23,11 +24,14 @@ from .errors import (
     UnsupportedContentError,
 )
 from .extractor import (
+    ChallengeDetection,
+    ExtractedDocument,
     decode_response_bytes,
     detect_challenge,
     detect_spa_shell,
     extract_by_content_type,
     extract_html,
+    extract_markdown_title,
     format_challenge_notice,
     is_unsupported_media_type,
     parse_media_type,
@@ -54,9 +58,11 @@ logger = logging.getLogger(__name__)
 TAVILY_EXTRACT_ENDPOINT = "https://api.tavily.com/extract"
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_TAVILY_RETRYABLE_STATUSES = frozenset({401, 403, 429, 432, 433})
 _PLAYWRIGHT_BLOCKED_RESOURCE_TYPES = frozenset(
     {"image", "media", "font", "stylesheet", "manifest", "other"}
 )
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -66,10 +72,89 @@ _DEFAULT_USER_AGENT = (
 
 _DEFAULT_HEADERS = {
     "User-Agent": _DEFAULT_USER_AGENT,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+    "Accept": "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9, application/xml;q=0.8, text/plain;q=0.8, */*;q=0.5",
     "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
     "Cache-Control": "no-cache",
 }
+
+
+def is_playwright_package_available() -> bool:
+    """Return True if ``playwright.async_api`` is importable in the current runtime."""
+    try:
+        return (
+            importlib.util.find_spec("playwright") is not None
+            and importlib.util.find_spec("playwright.async_api") is not None
+        )
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def _merge_notices(*parts: str) -> str:
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    return "；".join(dict.fromkeys(cleaned))
+
+
+def _process_tier1_response_sync(
+    *,
+    raw_bytes: bytes,
+    header_charset: str | None,
+    media_type: str,
+    status_code: int,
+    headers_dict: dict[str, str],
+    start_url: str,
+    current_url: str,
+    min_content_chars: int,
+) -> tuple[ExtractedDocument, ChallengeDetection | None, bool]:
+    """CPU-bound Tier 1 decode + extraction + challenge/SPA detection (run in worker thread)."""
+    decoded = decode_response_bytes(raw_bytes, header_charset=header_charset)
+    extracted = extract_by_content_type(
+        decoded,
+        media_type=media_type,
+        url=current_url,
+    )
+    challenge = detect_challenge(
+        status_code=status_code,
+        headers=headers_dict,
+        html=decoded if "html" in media_type else "",
+        extracted_text=extracted.markdown,
+        title=extracted.title,
+        requested_url=start_url,
+        final_url=current_url,
+    )
+    is_spa = (
+        challenge is None
+        and status_code < 400
+        and "html" in media_type
+        and detect_spa_shell(
+            decoded,
+            extracted.markdown,
+            min_content_chars=min_content_chars,
+        )
+    )
+    return extracted, challenge, is_spa
+
+
+def _process_tier3_html_sync(
+    *,
+    html: str,
+    rendered_title: str,
+    status_code: int,
+    requested_url: str,
+    final_url: str,
+) -> tuple[ExtractedDocument, str, ChallengeDetection | None]:
+    """CPU-bound Tier 3 HTML extraction + challenge detection (run in worker thread)."""
+    extracted = extract_html(html, url=final_url)
+    title = extracted.title or rendered_title
+    challenge = detect_challenge(
+        status_code=status_code,
+        headers=None,
+        html=html,
+        extracted_text=extracted.markdown,
+        title=title,
+        requested_url=requested_url,
+        final_url=final_url,
+    )
+    return extracted, title, challenge
 
 
 _PINNED_DNS_TARGETS: ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = (
@@ -189,10 +274,13 @@ class _SSRFPinnedHTTPTransport(httpx.AsyncHTTPTransport):
         dns_resolver: DNSResolver,
         limits: httpx.Limits,
         trust_env: bool = False,
+        http2: bool = _HTTP2_AVAILABLE,
         inner_backend: httpcore.AsyncNetworkBackend | None = None,
     ) -> None:
-        super().__init__(limits=limits, trust_env=trust_env)
+        super().__init__(limits=limits, trust_env=trust_env, http2=http2)
         ssl_context = httpx.create_ssl_context(verify=True, trust_env=trust_env)
+        if http2 and hasattr(ssl_context, "set_alpn_protocols"):
+            ssl_context.set_alpn_protocols(["h2", "http/1.1"])
         pinned_backend = _SSRFPinnedNetworkBackend(
             dns_resolver=dns_resolver,
             inner=inner_backend,
@@ -203,7 +291,7 @@ class _SSRFPinnedHTTPTransport(httpx.AsyncHTTPTransport):
             max_keepalive_connections=limits.max_keepalive_connections,
             keepalive_expiry=limits.keepalive_expiry,
             http1=True,
-            http2=False,
+            http2=http2,
             network_backend=pinned_backend,
         )
 
@@ -296,6 +384,7 @@ class WebFetchService:
                     proxy=self._settings.proxy_url,
                     follow_redirects=False,
                     trust_env=False,
+                    http2=_HTTP2_AVAILABLE,
                     timeout=httpx.Timeout(self._settings.timeout_sec),
                     limits=limits,
                     headers=dict(_DEFAULT_HEADERS),
@@ -308,6 +397,7 @@ class WebFetchService:
                 dns_resolver=self._dns_resolver,
                 limits=limits,
                 trust_env=trust_env,
+                http2=_HTTP2_AVAILABLE,
                 inner_backend=self._inner_network_backend,
             )
             self._direct_client = httpx.AsyncClient(
@@ -349,6 +439,21 @@ class WebFetchService:
         )
         return format_paginated_response(doc, page, from_cache=from_cache)
 
+    def _can_use_playwright(self) -> bool:
+        """Check whether Tier 3 Playwright is enabled AND actually available to run."""
+        if not self._settings.playwright_fallback_enabled:
+            return False
+        if self._playwright_runner is not None:
+            return True
+        return is_playwright_package_available()
+
+    @staticmethod
+    def _attach_notice(doc: CachedDocument, extra_notice: str) -> CachedDocument:
+        merged = _merge_notices(doc.notice, extra_notice)
+        if merged == doc.notice:
+            return doc
+        return replace(doc, notice=merged)
+
     async def fetch_document(
         self,
         url: str,
@@ -373,26 +478,56 @@ class WebFetchService:
                 return cached_js, True
 
         attempts: list[str] = []
+        render_js_notice = ""
+        playwright_attempted_for_render_js = False
 
-        # Explicit render_js=True path: pre-resolve & SSRF-validate any server-side
-        # 3xx redirect chain BEFORE launching Playwright (Chromium follows 3xx
-        # internally before page.route fires on redirect targets).
-        if render_js and self._settings.playwright_fallback_enabled:
-            resolved_url, via_proxy = await self._preflight_validate_redirects(
-                precheck.url
-            )
-            doc = await self._fetch_tier3_playwright(
-                resolved_url,
-                via_proxy=via_proxy,
-            )
-            self._store_cache(normalized_key_url, doc, is_js=True)
-            return doc, False
+        # Explicit render_js=True path: check availability upfront so missing Playwright
+        # or Chromium gracefully falls back to Tier 1/2 instead of hard-crashing.
+        if render_js:
+            if self._can_use_playwright():
+                playwright_attempted_for_render_js = True
+                resolved_url, via_proxy = await self._preflight_validate_redirects(
+                    precheck.url
+                )
+                try:
+                    doc = await self._fetch_tier3_playwright(
+                        resolved_url,
+                        via_proxy=via_proxy,
+                    )
+                    self._store_cache(normalized_key_url, doc, is_js=True)
+                    return doc, False
+                except (
+                    SecurityBlockedError,
+                    ChallengeBlockedError,
+                    UnsupportedContentError,
+                ):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    attempts.append(f"Tier 3 (Playwright): {type(exc).__name__}: {exc}")
+                    render_js_notice = (
+                        "无头浏览器（Playwright）当前不可用或启动失败，已自动降级为 HTTP / 云端抓取，动态 JS 渲染内容可能不完整。"
+                    )
+                    logger.warning(
+                        "[web_fetch] render_js=true 时 Playwright 不可用，降级为 Tier 1/2：%s",
+                        exc,
+                    )
+            else:
+                reason = (
+                    "未安装 playwright"
+                    if self._settings.playwright_fallback_enabled
+                    else "配置中未启用无头浏览器兜底"
+                )
+                attempts.append(f"Tier 3 (Playwright): {reason}")
+                render_js_notice = (
+                    f"当前环境{reason}，已自动降级为 HTTP / 云端抓取，动态 JS 渲染内容可能不完整。"
+                )
 
         # Tier 1: Fast proxy-aware httpx + Markdown extraction.
         tier1 = await self._fetch_tier1_httpx(precheck.url)
         if tier1.doc is not None and not tier1.is_spa_shell:
-            self._store_cache(normalized_key_url, tier1.doc, is_js=False)
-            return tier1.doc, False
+            final_doc = self._attach_notice(tier1.doc, render_js_notice)
+            self._store_cache(normalized_key_url, final_doc, is_js=False)
+            return final_doc, False
 
         target_for_fallback = tier1.final_url or precheck.url
         if tier1.is_spa_shell:
@@ -414,14 +549,19 @@ class WebFetchService:
                 target_url=target_for_fallback,
             )
             if tavily_doc is not None:
-                self._store_cache(normalized_key_url, tavily_doc, is_js=False)
-                return tavily_doc, False
+                final_doc = self._attach_notice(tavily_doc, render_js_notice)
+                self._store_cache(normalized_key_url, final_doc, is_js=False)
+                return final_doc, False
             if tavily_err:
                 attempts.append(f"Tier 2 (Tavily): {tavily_err}")
 
         # Tier 3: Optional Headless Playwright SPA fallback — ONLY for empty JS shells
-        # (or explicit render_js=True), NEVER to bypass CAPTCHAs or hard HTTP failures.
-        if (tier1.is_spa_shell or render_js) and self._settings.playwright_fallback_enabled:
+        # when Playwright is genuinely available, NEVER to bypass CAPTCHAs or hard HTTP failures.
+        if (
+            (tier1.is_spa_shell or render_js)
+            and not playwright_attempted_for_render_js
+            and self._can_use_playwright()
+        ):
             try:
                 final_precheck = self._guard.validate_syntax_and_policy(
                     target_for_fallback
@@ -441,10 +581,13 @@ class WebFetchService:
             except Exception as exc:  # noqa: BLE001
                 attempts.append(f"Tier 3 (Playwright): {type(exc).__name__}: {exc}")
 
-        # If Tier 1 returned minimal static text (SPA shell) and fallbacks were disabled
-        # or unavailable, return a clear failure explaining why.
-        if tier1.is_spa_shell and not self._settings.playwright_fallback_enabled:
-            attempts.append("Tier 3 (Playwright): 未启用无头浏览器兜底")
+        # If Tier 1 returned minimal static text (SPA shell) and Tier 3 could not run,
+        # explain clearly why.
+        if tier1.is_spa_shell and not playwright_attempted_for_render_js and not self._can_use_playwright():
+            if not self._settings.playwright_fallback_enabled:
+                attempts.append("Tier 3 (Playwright): 未启用无头浏览器兜底")
+            elif not render_js:
+                attempts.append("Tier 3 (Playwright): 当前环境未安装 playwright")
 
         summary = "；".join(attempts) if attempts else "未能获取到网页正文"
         raise FetchFailedError(
@@ -614,7 +757,7 @@ class WebFetchService:
                                 content_type=media_type,
                             )
 
-                        raw_bytes = await self._read_bounded_stream(response)
+                        raw_bytes, download_truncated = await self._read_bounded_stream(response)
                         headers_dict = dict(response.headers)
                         break
                 finally:
@@ -636,23 +779,19 @@ class WebFetchService:
                 allow_fallback=True,
             )
 
-        decoded = decode_response_bytes(raw_bytes, header_charset=header_charset)
-        extracted = extract_by_content_type(
-            decoded,
+        extracted, challenge, is_spa = await asyncio.to_thread(
+            _process_tier1_response_sync,
+            raw_bytes=raw_bytes,
+            header_charset=header_charset,
             media_type=media_type,
-            url=current_url,
+            status_code=status,
+            headers_dict=headers_dict,
+            start_url=start_url,
+            current_url=current_url,
+            min_content_chars=self._settings.min_content_chars,
         )
 
         # Ethical anti-bot/CAPTCHA/login-wall check MUST run before any fallback!
-        challenge = detect_challenge(
-            status_code=status,
-            headers=headers_dict,
-            html=decoded if "html" in media_type else "",
-            extracted_text=extracted.markdown,
-            title=extracted.title,
-            requested_url=start_url,
-            final_url=current_url,
-        )
         if challenge is not None:
             raise ChallengeBlockedError(
                 format_challenge_notice(current_url, challenge),
@@ -670,11 +809,7 @@ class WebFetchService:
                 allow_fallback=allow_fallback,
             )
 
-        if "html" in media_type and detect_spa_shell(
-            decoded,
-            extracted.markdown,
-            min_content_chars=self._settings.min_content_chars,
-        ):
+        if is_spa:
             return _Tier1Outcome(
                 final_url=current_url,
                 is_spa_shell=True,
@@ -688,6 +823,11 @@ class WebFetchService:
                 allow_fallback=True,
             )
 
+        truncation_notice = ""
+        if download_truncated:
+            cap_mb = self._settings.max_download_bytes / (1024 * 1024)
+            truncation_notice = f"页面原始体积达到下载保护上限（{cap_mb:g} MB），末尾部分内容已被安全截断。"
+
         source_tier = "HTTP 代理" if used_proxy else "HTTP 直抓"
         doc = CachedDocument(
             requested_url=start_url,
@@ -697,24 +837,28 @@ class WebFetchService:
             source_tier=source_tier,
             content_type=media_type,
             fetched_at=self._clock(),
+            notice=truncation_notice,
         )
         return _Tier1Outcome(doc=doc, final_url=current_url)
 
-    async def _read_bounded_stream(self, response: httpx.Response) -> bytes:
-        """Read response body incrementally with a hard memory ceiling."""
+    async def _read_bounded_stream(self, response: httpx.Response) -> tuple[bytes, bool]:
+        """Read response body incrementally with a hard memory ceiling and truncation flag."""
         limit = self._settings.max_download_bytes
         buf = bytearray()
+        truncated = False
         async for chunk in response.aiter_bytes():
             if not chunk:
                 continue
             remaining = limit - len(buf)
             if remaining <= 0:
+                truncated = True
                 break
             if len(chunk) > remaining:
                 buf.extend(chunk[:remaining])
+                truncated = True
                 break
             buf.extend(chunk)
-        return bytes(buf)
+        return bytes(buf), truncated
 
     # ------------------------------------------------------------------
     # Tier 2: Tavily Extract Fallback
@@ -745,7 +889,7 @@ class WebFetchService:
                 last_error = f"请求 Tavily 失败（{type(exc).__name__}）"
                 continue
 
-            if response.status_code in {401, 403, 429}:
+            if response.status_code in _TAVILY_RETRYABLE_STATUSES:
                 last_error = f"Tavily 返回 HTTP {response.status_code}"
                 continue
             if response.status_code != 200:
@@ -765,7 +909,7 @@ class WebFetchService:
 
             item = results[0] if isinstance(results[0], dict) else {}
             raw_content = str(item.get("raw_content") or item.get("content") or "").strip()
-            title = str(item.get("title") or "").strip()
+            title = str(item.get("title") or "").strip() or extract_markdown_title(raw_content)
             final_url = str(item.get("url") or target_url).strip() or target_url
 
             if not raw_content:
@@ -773,7 +917,8 @@ class WebFetchService:
                 break
 
             # Still verify Tavily didn't merely scrape a CAPTCHA/login interstitial.
-            challenge = detect_challenge(
+            challenge = await asyncio.to_thread(
+                detect_challenge,
                 status_code=200,
                 headers=None,
                 html=raw_content,
@@ -827,17 +972,11 @@ class WebFetchService:
             via_proxy=self.should_use_proxy(final_syntax.hostname),
         )
 
-        extracted = extract_html(rendered.html, url=final_url)
-        title = extracted.title or rendered.title
-
-        # Ethical boundary: if the rendered SPA presents a CAPTCHA/login wall,
-        # stop immediately and report honestly — NEVER interact with or bypass it.
-        challenge = detect_challenge(
-            status_code=rendered.status_code,
-            headers=None,
+        extracted, title, challenge = await asyncio.to_thread(
+            _process_tier3_html_sync,
             html=rendered.html,
-            extracted_text=extracted.markdown,
-            title=title,
+            rendered_title=rendered.title,
+            status_code=rendered.status_code,
             requested_url=url,
             final_url=final_url,
         )
@@ -938,7 +1077,7 @@ class WebFetchService:
                                 )
                                 await getattr(route, "abort")("blockedbyclient")
                                 return
-                        elif not req_url.startswith("about:"):
+                        elif not req_url.startswith(("about:", "blob:", "data:")):
                             await getattr(route, "abort")("blockedbyclient")
                             return
                         await getattr(route, "continue_")()

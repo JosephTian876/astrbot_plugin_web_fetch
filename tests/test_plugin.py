@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
 import sys
 import tempfile
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,10 +122,51 @@ def _load_plugin_main_module(root_dir: str):
         pytest.skip("AstrBot runtime not available on sys.path")
 
     pkg_name = "astrbot_plugin_web_fetch"
-    parent_dir = str(PLUGIN_ROOT.parent)
-    if parent_dir not in sys.path:
-        sys.path.insert(0, parent_dir)
+    if PLUGIN_ROOT.name == pkg_name:
+        parent_dir = str(PLUGIN_ROOT.parent)
+        if parent_dir not in sys.path:
+            sys.path.insert(0, parent_dir)
+    elif pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(PLUGIN_ROOT)]
+        pkg.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg
     return importlib.import_module(f"{pkg_name}.main")
+
+
+def test_astrbot_cloud_logging_and_static_compliance() -> None:
+    """Enforce AstrBot Cloud static checks: ZERO stdlib logging, print(), or __del__."""
+    prod_files = [
+        PLUGIN_ROOT / "main.py",
+        PLUGIN_ROOT / "cep_bridge.py",
+        *sorted((PLUGIN_ROOT / "core").glob("*.py")),
+    ]
+    for file_path in prod_files:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "logging" and not alias.name.startswith("logging."), (
+                        f"Forbidden stdlib logging import in {file_path}:{node.lineno}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod != "logging" and not mod.startswith("logging."), (
+                    f"Forbidden stdlib logging import in {file_path}:{node.lineno}"
+                )
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    assert node.func.id != "print", (
+                        f"Forbidden print() call in {file_path}:{node.lineno}"
+                    )
+                elif isinstance(node.func, ast.Attribute):
+                    assert node.func.attr != "getLogger", (
+                        f"Forbidden getLogger() call in {file_path}:{node.lineno}"
+                    )
+            elif isinstance(node, ast.FunctionDef):
+                assert node.name != "__del__", (
+                    f"Forbidden __del__ method in {file_path}:{node.lineno}"
+                )
 
 
 async def test_astrbot_v4_plugin_invariants_and_end_to_end_tool_call() -> None:
@@ -143,6 +186,14 @@ async def _run_astrbot_v4_integration(temp_root: str) -> None:
     assert "initialize" in cls.__dict__
     assert "terminate" in cls.__dict__
 
+    # Verify dependency-injected astrbot.api.logger flows cleanly into service & CEP bridge.
+    from astrbot.api import logger as astrbot_logger
+    from core.logger import NULL_LOGGER, LoggerLike
+
+    assert isinstance(NULL_LOGGER, LoggerLike)
+    NULL_LOGGER.debug("noop %s", 1)
+    NULL_LOGGER.warning("noop %s", 2)
+
     # Verify schema passes AstrBot's Pydantic FunctionTool validation & SUPPORTED_TYPES.
     schema = main_mod.TOOL_PARAMETERS_SCHEMA
     for prop in schema["properties"].values():
@@ -160,6 +211,8 @@ async def _run_astrbot_v4_integration(temp_root: str) -> None:
         }
     )
     plugin = cls(fake_context, config={"enabled": True, "default_max_chars": 2000})
+    assert plugin.service._logger is astrbot_logger
+    assert plugin._cep_bridge._logger is astrbot_logger
     await plugin.initialize()
 
     registered = llm_tools.get_func(main_mod.TOOL_NAME)

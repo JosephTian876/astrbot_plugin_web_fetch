@@ -109,8 +109,12 @@ class WebFetchPlugin(Star):
         self._terminated: bool = False
         host_config = self._read_host_config()
         self.settings: Settings = parse_settings(config, host_config=host_config)
-        self.service: WebFetchService = WebFetchService(self.settings)
-        self._cep_bridge: WebFetchCepBridge = WebFetchCepBridge(self)
+        self.service: WebFetchService = WebFetchService(
+            self.settings, logger=astrbot_logger
+        )
+        self._cep_bridge: WebFetchCepBridge = WebFetchCepBridge(
+            self, logger=astrbot_logger
+        )
 
     def _read_host_config(self) -> Any:
         """Read AstrBot core config safely to auto-reuse websearch_tavily_key."""
@@ -178,6 +182,7 @@ class WebFetchPlugin(Star):
             playwright_runner=old_service._playwright_runner,
             inner_network_backend=old_service._inner_network_backend,
             clock=old_service._clock,
+            logger=old_service._logger,
         )
 
         # Carry over unexpired cache entries only when cache policy is unchanged.

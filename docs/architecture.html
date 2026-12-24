@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>astrbot_plugin_web_fetch 架构图</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #f8fafc;
+      color: #0f172a;
+      font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+      padding: 20px 24px 24px;
+      width: 1440px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      padding: 0 4px;
+    }
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .title-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: #0891b2;
+      box-shadow: 0 0 0 3px rgba(8, 145, 178, 0.16);
+      flex: none;
+    }
+    .title-main {
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: #0f172a;
+      font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+    }
+    .title-sub {
+      font-size: 14px;
+      font-weight: 500;
+      color: #64748b;
+      margin-left: 2px;
+    }
+    .meta-pills {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      font-size: 12px;
+      font-weight: 600;
+      color: #334155;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+    .stage-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      box-shadow: 0 2px 12px rgba(15, 23, 42, 0.05);
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    svg.arch-svg {
+      display: block;
+      width: 1392px;
+      height: 696px;
+    }
+    .mono {
+      font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    }
+    .sans {
+      font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    }
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    .summary-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 14px;
+      padding: 15px 18px 16px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+    }
+    .summary-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 10px;
+    }
+    .summary-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex: none;
+    }
+    .summary-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .summary-list li {
+      position: relative;
+      padding-left: 13px;
+      font-size: 12.2px;
+      line-height: 1.5;
+      color: #475569;
+    }
+    .summary-list li::before {
+      content: "•";
+      position: absolute;
+      left: 0;
+      top: 0;
+      color: #94a3b8;
+      font-weight: 700;
+    }
+    .summary-list code {
+      font-family: "Cascadia Mono", "Consolas", monospace;
+      font-size: 11.4px;
+      background: #f1f5f9;
+      color: #0f172a;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="header-left">
+      <span class="title-dot"></span>
+      <span class="title-main">astrbot_plugin_web_fetch</span>
+      <span class="title-sub">网页正文抓取 · 系统架构</span>
+    </div>
+    <div class="meta-pills">
+      <span class="pill"><span class="pill-dot" style="background:#0891b2"></span>MIT · AstrBot 插件</span>
+      <span class="pill"><span class="pill-dot" style="background:#059669"></span>三层递进流水线</span>
+      <span class="pill"><span class="pill-dot" style="background:#e11d48"></span>SSRF 纵深防线</span>
+      <span class="pill"><span class="pill-dot" style="background:#d97706"></span>CEP v2 陪伴小屋桥接</span>
+    </div>
+  </div>
+
+  <div class="stage-card">
+    <svg class="arch-svg" viewBox="0 0 1392 696" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <pattern id="grid-wf" width="28" height="28" patternUnits="userSpaceOnUse">
+          <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#eef2f6" stroke-width="1" />
+        </pattern>
+        <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b" />
+        </marker>
+        <marker id="arr-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#059669" />
+        </marker>
+        <marker id="arr-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e11d48" />
+        </marker>
+        <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed" />
+        </marker>
+        <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d97706" />
+        </marker>
+        <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="116%">
+          <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#0f172a" flood-opacity="0.06" />
+        </filter>
+      </defs>
+
+      <!-- Subtle grid background -->
+      <rect x="0" y="0" width="1392" height="696" fill="url(#grid-wf)" />
+
+      <!-- Dashed Plugin Internal Boundary -->
+      <rect x="224" y="24" width="934" height="608" rx="16"
+            fill="rgba(255, 251, 235, 0.28)" stroke="#d97706" stroke-width="1.6" stroke-dasharray="7 5" />
+      <rect x="240" y="13" width="562" height="22" rx="6" fill="#ffffff" />
+      <text x="250" y="28" class="mono" font-size="11.5" font-weight="600" fill="#b45309">
+        core/ &amp; cep_bridge.py：零 import astrbot · 零内置 logging · main.py 唯一框架入口
+      </text>
+
+      <!-- ==================== CONNECTIONS (drawn below cards, labels above) ==================== -->
+
+      <!-- LLM -> main.py -->
+      <path d="M 192 214 L 240 214" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)" />
+
+      <!-- main.py -> core/fetcher.py -->
+      <path d="M 470 214 L 542 214" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)" />
+
+      <!-- main.py -> core/config.py & logger.py (dashed purple injection) -->
+      <path d="M 358 266 L 358 340" fill="none" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arr-purple)" />
+
+      <!-- core/fetcher.py <-> core/security.py -->
+      <path d="M 668 164 L 668 126" fill="none" stroke="#e11d48" stroke-width="1.8" marker-start="url(#arr-rose)" marker-end="url(#arr-rose)" />
+
+      <!-- core/fetcher.py <-> core/pagination.py -->
+      <path d="M 668 278 L 668 338" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-start="url(#arr-purple)" marker-end="url(#arr-purple)" />
+
+      <!-- core/fetcher.py -> core/extractor.py (clean separate channel x=524) -->
+      <path d="M 548 258 L 524 258 L 524 548 L 542 548" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-emerald)" />
+
+      <!-- core/extractor.py -> Compliance Stop Gate -->
+      <path d="M 788 548 L 844 548" fill="none" stroke="#e11d48" stroke-width="1.8" marker-end="url(#arr-rose)" />
+
+      <!-- core/fetcher.py -> Tier 1 -->
+      <path d="M 788 196 L 820 196 L 820 112 L 844 112" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)" />
+
+      <!-- Tier 1 -> Tier 2 -> Tier 3 vertical cascade -->
+      <path d="M 992 162 L 992 204" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arr-amber)" />
+      <path d="M 992 310 L 992 352" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arr-amber)" />
+
+      <!-- Tiers -> External targets -->
+      <path d="M 1134 112 L 1184 112" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr-slate)" />
+      <path d="M 1134 260 L 1184 260" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr-slate)" />
+      <path d="M 1134 408 L 1184 408" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arr-slate)" />
+
+      <!-- CEP v2 Cottage <-> cep_bridge.py -->
+      <path d="M 198 548 L 240 548" fill="none" stroke="#d97706" stroke-width="2" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)" />
+
+      <!-- cep_bridge.py -> core/fetcher.py (clean separate channel x=486, zero pill overlap) -->
+      <path d="M 470 526 L 486 526 L 486 236 L 542 236" fill="none" stroke="#d97706" stroke-width="1.7" stroke-dasharray="5 3" marker-end="url(#arr-amber)" />
+
+      <!-- ==================== EXTERNAL NODES (LEFT) ==================== -->
+
+      <!-- LLM -->
+      <g filter="url(#card-shadow)">
+        <rect x="24" y="166" width="168" height="92" rx="12" fill="#f1f5f9" stroke="#64748b" stroke-width="1.6" />
+        <rect x="36" y="178" width="22" height="18" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1" />
+        <text x="47" y="191" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#475569">AI</text>
+        <text x="108" y="208" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#0f172a">大模型 (LLM)</text>
+        <text x="108" y="228" text-anchor="middle" class="sans" font-size="11.2" fill="#475569">调用 web_fetch 阅读</text>
+        <text x="108" y="245" text-anchor="middle" class="sans" font-size="10.8" fill="#64748b">完整保留联网搜索工具</text>
+      </g>
+
+      <!-- Companion Cottage -->
+      <g filter="url(#card-shadow)">
+        <rect x="24" y="500" width="168" height="96" rx="12" fill="#f1f5f9" stroke="#64748b" stroke-width="1.6" />
+        <rect x="36" y="512" width="38" height="18" rx="4" fill="#ffffff" stroke="#d97706" stroke-width="1" />
+        <text x="55" y="525" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#b45309">CEP v2</text>
+        <text x="108" y="544" text-anchor="middle" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">陪伴小屋宿主</text>
+        <text x="108" y="564" text-anchor="middle" class="mono" font-size="10.5" fill="#475569">understanding.web</text>
+        <text x="108" y="581" text-anchor="middle" class="sans" font-size="10.8" fill="#64748b">可选联动 · 无则静默跳过</text>
+      </g>
+
+      <!-- ==================== INTERNAL COLUMN 1 ==================== -->
+
+      <!-- main.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="246" y="164" width="224" height="102" rx="12" fill="#ecfeff" stroke="#0891b2" stroke-width="1.8" />
+        <rect x="258" y="175" width="38" height="17" rx="4" fill="#ffffff" stroke="#67e8f9" stroke-width="1" />
+        <text x="277" y="187" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#0891b2">ENTRY</text>
+        <text x="458" y="187" text-anchor="end" class="sans" font-size="10.2" fill="#0e7490">薄适配层</text>
+        <text x="358" y="209" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#0f172a">main.py</text>
+        <text x="358" y="229" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">单工具 web_fetch · 唯一依赖 AstrBot</text>
+        <text x="358" y="248" text-anchor="middle" class="sans" font-size="10.7" fill="#0e7490">on_llm_request 静态隐藏内置重复抓页</text>
+      </g>
+
+      <!-- core/config.py & core/logger.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="246" y="346" width="224" height="90" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.6" />
+        <rect x="258" y="357" width="34" height="17" rx="4" fill="#ffffff" stroke="#6ee7b7" stroke-width="1" />
+        <text x="275" y="369" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#059669">CORE</text>
+        <text x="458" y="369" text-anchor="end" class="sans" font-size="10.2" fill="#047857">配置与日志</text>
+        <text x="358" y="391" text-anchor="middle" class="mono" font-size="12.4" font-weight="700" fill="#0f172a">config.py · logger.py</text>
+        <text x="358" y="410" text-anchor="middle" class="sans" font-size="11" fill="#334155">复用核心 Tavily Key · 非有限数钳制</text>
+        <text x="358" y="426" text-anchor="middle" class="sans" font-size="10.4" fill="#047857">注入式 LoggerLike / NullLogger 零内置日志</text>
+      </g>
+
+      <!-- cep_bridge.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="246" y="498" width="224" height="100" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" />
+        <rect x="258" y="509" width="46" height="17" rx="4" fill="#ffffff" stroke="#fcd34d" stroke-width="1" />
+        <text x="281" y="521" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#b45309">BRIDGE</text>
+        <text x="458" y="521" text-anchor="end" class="sans" font-size="10.2" fill="#b45309">可选联动</text>
+        <text x="358" y="543" text-anchor="middle" class="mono" font-size="13.8" font-weight="700" fill="#0f172a">cep_bridge.py</text>
+        <text x="358" y="563" text-anchor="middle" class="sans" font-size="11" fill="#334155">能力面板 + web.fetch_article 服务</text>
+        <text x="358" y="582" text-anchor="middle" class="sans" font-size="10.5" fill="#92400e">7 项安全热更新 · 零密钥零白名单泄露</text>
+      </g>
+
+      <!-- ==================== INTERNAL COLUMN 2 ==================== -->
+
+      <!-- core/security.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="548" y="42" width="240" height="80" rx="12" fill="#fff1f2" stroke="#e11d48" stroke-width="1.8" />
+        <rect x="560" y="52" width="42" height="17" rx="4" fill="#ffffff" stroke="#fda4af" stroke-width="1" />
+        <text x="581" y="64" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#e11d48">GUARD</text>
+        <text x="776" y="64" text-anchor="end" class="sans" font-size="10.2" fill="#be123c">安全防线</text>
+        <text x="668" y="84" text-anchor="middle" class="mono" font-size="13.5" font-weight="700" fill="#0f172a">core/security.py</text>
+        <text x="668" y="104" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">DNS Pinning · 逐跳 SSRF · 黑白名单</text>
+      </g>
+
+      <!-- core/fetcher.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="548" y="168" width="240" height="106" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="2" />
+        <rect x="560" y="179" width="52" height="17" rx="4" fill="#ffffff" stroke="#6ee7b7" stroke-width="1" />
+        <text x="586" y="191" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#059669">PIPELINE</text>
+        <text x="776" y="191" text-anchor="end" class="sans" font-size="10.2" fill="#047857">核心编排</text>
+        <text x="668" y="213" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#0f172a">core/fetcher.py</text>
+        <text x="668" y="234" text-anchor="middle" class="sans" font-size="11.4" fill="#334155">WebFetchService 三层调度中心</text>
+        <text x="668" y="254" text-anchor="middle" class="sans" font-size="11" fill="#047857">流式体积限流 · HTTP/2 · 异常精确分级</text>
+      </g>
+
+      <!-- core/pagination.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="548" y="344" width="240" height="92" rx="12" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8" />
+        <rect x="560" y="355" width="44" height="17" rx="4" fill="#ffffff" stroke="#c4b5fd" stroke-width="1" />
+        <text x="582" y="367" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#7c3aed">CACHE</text>
+        <text x="776" y="367" text-anchor="end" class="sans" font-size="10.2" fill="#6d28d9">内存分页</text>
+        <text x="668" y="389" text-anchor="middle" class="mono" font-size="13.5" font-weight="700" fill="#0f172a">core/pagination.py</text>
+        <text x="668" y="408" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">TTL/LRU 缓存 · URL 规范化索引</text>
+        <text x="668" y="425" text-anchor="middle" class="sans" font-size="10.8" fill="#6d28d9">换行边界对齐 · offset 无损分页续读</text>
+      </g>
+
+      <!-- core/extractor.py -->
+      <g filter="url(#card-shadow)">
+        <rect x="548" y="498" width="240" height="100" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.8" />
+        <rect x="560" y="509" width="54" height="17" rx="4" fill="#ffffff" stroke="#6ee7b7" stroke-width="1" />
+        <text x="587" y="521" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#059669">EXTRACT</text>
+        <text x="776" y="521" text-anchor="end" class="sans" font-size="10.2" fill="#047857">正文提取</text>
+        <text x="668" y="543" text-anchor="middle" class="mono" font-size="13.6" font-weight="700" fill="#0f172a">core/extractor.py</text>
+        <text x="668" y="563" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">to_thread 异步卸载 · 编码纠偏</text>
+        <text x="668" y="582" text-anchor="middle" class="sans" font-size="10.8" fill="#047857">微信 #js_content 保留 · SPA/挑战检测</text>
+      </g>
+
+      <!-- ==================== INTERNAL COLUMN 3 (3-TIER CASCADE) ==================== -->
+
+      <!-- Tier 1 -->
+      <g filter="url(#card-shadow)">
+        <rect x="850" y="62" width="284" height="100" rx="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.8" />
+        <rect x="862" y="73" width="48" height="18" rx="4" fill="#059669" />
+        <text x="886" y="86" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#ffffff">TIER 1</text>
+        <text x="1018" y="87" text-anchor="middle" class="sans" font-size="13.2" font-weight="700" fill="#0f172a">极速直抓 + 智能代理分流</text>
+        <text x="992" y="112" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">httpx HTTP/2 · Accept text/markdown</text>
+        <text x="992" y="131" text-anchor="middle" class="sans" font-size="11" fill="#334155">国内域名直连 / 海外走代理 · 微信 #js_content</text>
+        <text x="992" y="149" text-anchor="middle" class="sans" font-size="10.5" fill="#047857">IP Pinning 防 DNS 重绑定 · 逐跳 3xx 复检</text>
+      </g>
+
+      <!-- Tier 2 -->
+      <g filter="url(#card-shadow)">
+        <rect x="850" y="210" width="284" height="100" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" />
+        <rect x="862" y="221" width="48" height="18" rx="4" fill="#d97706" />
+        <text x="886" y="234" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#ffffff">TIER 2</text>
+        <text x="1018" y="235" text-anchor="middle" class="sans" font-size="13.2" font-weight="700" fill="#0f172a">Tavily Extract 多 Key 轮换</text>
+        <text x="992" y="260" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">自动复用核心 websearch_tavily_key</text>
+        <text x="992" y="279" text-anchor="middle" class="sans" font-size="11" fill="#334155">遇 401/403/429/432/433 自动切换下把 Key</text>
+        <text x="992" y="297" text-anchor="middle" class="sans" font-size="10.5" fill="#92400e">云端返回内容仍须经过人机验证合规复检</text>
+      </g>
+
+      <!-- Tier 3 -->
+      <g filter="url(#card-shadow)">
+        <rect x="850" y="358" width="284" height="100" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" />
+        <rect x="862" y="369" width="48" height="18" rx="4" fill="#b45309" />
+        <text x="886" y="382" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#ffffff">TIER 3</text>
+        <text x="1018" y="383" text-anchor="middle" class="sans" font-size="13.2" font-weight="700" fill="#0f172a">Playwright SPA 按需渲染</text>
+        <text x="992" y="408" text-anchor="middle" class="sans" font-size="11.2" fill="#334155">仅空壳 SPA 或 render_js=true 时触发</text>
+        <text x="992" y="427" text-anchor="middle" class="sans" font-size="11" fill="#334155">屏蔽图片/字体/样式 · 全路由 SSRF 拦截</text>
+        <text x="992" y="445" text-anchor="middle" class="sans" font-size="10.5" fill="#92400e">缺环境自动优雅降级 T1/T2 · 用毕即关浏览器</text>
+      </g>
+
+      <!-- Ethical Hard-Stop Boundary -->
+      <g filter="url(#card-shadow)">
+        <rect x="850" y="498" width="284" height="100" rx="12" fill="#fff1f2" stroke="#e11d48" stroke-width="1.8" />
+        <rect x="862" y="509" width="48" height="18" rx="4" fill="#e11d48" />
+        <text x="886" y="522" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#ffffff">STOP</text>
+        <text x="1018" y="523" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#0f172a">合规反爬 · 验证码/登录墙即停</text>
+        <text x="992" y="548" text-anchor="middle" class="sans" font-size="11" fill="#334155">Turnstile / reCAPTCHA / hCaptcha / 401</text>
+        <text x="992" y="567" text-anchor="middle" class="sans" font-size="11" fill="#334155">立即中止返回中文说明，绝不尝试绕过</text>
+        <text x="992" y="585" text-anchor="middle" class="sans" font-size="10.2" fill="#be123c">长文底部评论验证码不误杀 · 绝不借用登录态</text>
+      </g>
+
+      <!-- ==================== EXTERNAL NODES (RIGHT) ==================== -->
+
+      <!-- Public Web -->
+      <g filter="url(#card-shadow)">
+        <rect x="1190" y="68" width="178" height="88" rx="12" fill="#f1f5f9" stroke="#64748b" stroke-width="1.6" />
+        <text x="1279" y="96" text-anchor="middle" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">公网网页 / 微信</text>
+        <text x="1279" y="116" text-anchor="middle" class="sans" font-size="11.2" fill="#475569">文档站 · 博客 · 公众号</text>
+        <text x="1279" y="135" text-anchor="middle" class="mono" font-size="10.5" fill="#64748b">http(s) / #js_content</text>
+      </g>
+
+      <!-- Tavily API -->
+      <g filter="url(#card-shadow)">
+        <rect x="1190" y="216" width="178" height="88" rx="12" fill="#f1f5f9" stroke="#64748b" stroke-width="1.6" />
+        <text x="1279" y="244" text-anchor="middle" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">Tavily Extract</text>
+        <text x="1279" y="264" text-anchor="middle" class="sans" font-size="11.2" fill="#475569">云端 Markdown 提取</text>
+        <text x="1279" y="283" text-anchor="middle" class="mono" font-size="10.5" fill="#64748b">api.tavily.com/extract</text>
+      </g>
+
+      <!-- Headless Chromium -->
+      <g filter="url(#card-shadow)">
+        <rect x="1190" y="364" width="178" height="88" rx="12" fill="#f1f5f9" stroke="#64748b" stroke-width="1.6" />
+        <text x="1279" y="392" text-anchor="middle" class="sans" font-size="13.5" font-weight="700" fill="#0f172a">无头 Chromium</text>
+        <text x="1279" y="412" text-anchor="middle" class="sans" font-size="11.2" fill="#475569">并发限流 · 即用即关</text>
+        <text x="1279" y="431" text-anchor="middle" class="mono" font-size="10.5" fill="#64748b">Playwright (可选)</text>
+      </g>
+
+      <!-- ==================== EDGE LABEL PILLS (drawn on top, zero strikethrough) ==================== -->
+      <!-- LLM -> main -->
+      <rect x="195" y="193" width="44" height="17" rx="4" fill="#ffffff" />
+      <text x="217" y="205" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#059669">调用工具</text>
+
+      <!-- main -> fetcher -->
+      <rect x="484" y="193" width="48" height="17" rx="4" fill="#ffffff" />
+      <text x="508" y="205" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#059669">抓取调度</text>
+
+      <!-- main -> config/logger -->
+      <rect x="323" y="294" width="70" height="18" rx="4" fill="#ffffff" />
+      <text x="358" y="307" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#7c3aed">注入 logger</text>
+
+      <!-- fetcher <-> security -->
+      <rect x="619" y="136" width="98" height="18" rx="4" fill="#ffffff" />
+      <text x="668" y="149" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#e11d48">预检 + 逐跳校验</text>
+
+      <!-- fetcher <-> pagination -->
+      <rect x="619" y="299" width="98" height="18" rx="4" fill="#ffffff" />
+      <text x="668" y="312" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#7c3aed">缓存命中 / 分页</text>
+
+      <!-- fetcher -> extractor (strictly clear of amber x=486 line) -->
+      <rect x="500" y="454" width="48" height="18" rx="4" fill="#ffffff" />
+      <text x="524" y="467" text-anchor="middle" class="sans" font-size="10" font-weight="600" fill="#059669">线程提取</text>
+
+      <!-- extractor -> stop -->
+      <rect x="792" y="527" width="48" height="17" rx="4" fill="#ffffff" />
+      <text x="816" y="539" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#e11d48">命中拦截</text>
+
+      <!-- T1 -> T2 -->
+      <rect x="944" y="174" width="96" height="18" rx="4" fill="#ffffff" />
+      <text x="992" y="187" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#b45309">超时 / 空壳回退</text>
+
+      <!-- T2 -> T3 -->
+      <rect x="948" y="322" width="88" height="18" rx="4" fill="#ffffff" />
+      <text x="992" y="335" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#b45309">SPA 空壳兜底</text>
+
+      <!-- CEP <-> bridge -->
+      <rect x="195" y="527" width="44" height="17" rx="4" fill="#ffffff" />
+      <text x="217" y="539" text-anchor="middle" class="sans" font-size="10.2" font-weight="600" fill="#b45309">面板/服务</text>
+
+      <!-- ==================== LEGEND STRIP ==================== -->
+      <g transform="translate(30, 650)">
+        <text x="0" y="17" class="sans" font-size="12" font-weight="700" fill="#334155">图例 Legend</text>
+
+        <rect x="86" y="6" width="16" height="13" rx="3.5" fill="#ecfeff" stroke="#0891b2" stroke-width="1.4" />
+        <text x="108" y="17" class="sans" font-size="11.5" fill="#475569">框架入口 (Entry)</text>
+
+        <rect x="218" y="6" width="16" height="13" rx="3.5" fill="#ecfdf5" stroke="#059669" stroke-width="1.4" />
+        <text x="240" y="17" class="sans" font-size="11.5" fill="#475569">核心抓取与提取 (Core)</text>
+
+        <rect x="382" y="6" width="16" height="13" rx="3.5" fill="#fff1f2" stroke="#e11d48" stroke-width="1.4" />
+        <text x="404" y="17" class="sans" font-size="11.5" fill="#475569">SSRF 与合规边界 (Security)</text>
+
+        <rect x="572" y="6" width="16" height="13" rx="3.5" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4" />
+        <text x="594" y="17" class="sans" font-size="11.5" fill="#475569">缓存与分页 (Cache)</text>
+
+        <rect x="724" y="6" width="16" height="13" rx="3.5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4" />
+        <text x="746" y="17" class="sans" font-size="11.5" fill="#475569">云端兜底 / CEP v2 桥接</text>
+
+        <rect x="896" y="6" width="16" height="13" rx="3.5" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4" />
+        <text x="918" y="17" class="sans" font-size="11.5" fill="#475569">外部角色 / 目标服务 (External)</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="summary-grid">
+    <div class="summary-card">
+      <div class="summary-title">
+        <span class="summary-dot" style="background:#059669"></span>
+        <span>三层递进流水线与内置去重</span>
+      </div>
+      <ul class="summary-list">
+        <li>单一低噪声工具 <code>web_fetch(url, max_chars, offset, render_js)</code>，最小化工具 Schema Token 占用</li>
+        <li>Tier 1 支持 HTTP/2、<code>text/markdown</code> 直出、国内直连 / 海外代理分流及微信公众号 <code>#js_content</code> 完整保留</li>
+        <li>Tier 2 自动复用核心 <code>websearch_tavily_key</code>，遇 401/403/429/432/433 自动轮换下一 Key</li>
+        <li>Tier 3 仅在纯 JS 空壳或显式 <code>render_js=true</code> 时按需启动无头浏览器，缺环境优雅降级</li>
+        <li>支持静态隐藏 <code>deepseek_fetch_web_page</code> 等重复读页工具，完整保留 <code>web_search_deepseek</code> 与 KV-Cache 前缀</li>
+      </ul>
+    </div>
+
+    <div class="summary-card">
+      <div class="summary-title">
+        <span class="summary-dot" style="background:#e11d48"></span>
+        <span>纵深 SSRF 防线与合规反爬</span>
+      </div>
+      <ul class="summary-list">
+        <li>拦截环回、RFC1918 私网、云元数据、CGNAT、IPv6 内嵌及八进制 / 十六进制 / 整数混淆 IP</li>
+        <li>直连传输层采用 <code>_SSRFPinnedNetworkBackend</code> 绑定已校验 IP，根除 DNS 重绑定 TOCTOU 窗口</li>
+        <li>手动逐跳重定向校验 + Playwright 全路由子请求二次 SSRF 拦截，支持域名黑白名单</li>
+        <li>识别 Cloudflare Turnstile、reCAPTCHA、hCaptcha 与登录墙后立即中止回报，绝不尝试绕过</li>
+        <li>流式下载体积上限 + <code>asyncio.to_thread</code> 后台解析，防内存暴涨与主事件循环阻塞</li>
+      </ul>
+    </div>
+
+    <div class="summary-card">
+      <div class="summary-title">
+        <span class="summary-dot" style="background:#d97706"></span>
+        <span>无损缓存分页与 CEP v2 生态</span>
+      </div>
+      <ul class="summary-list">
+        <li>规范化 URL（忽略 fragment 与默认端口）短时 TTL/LRU 缓存，长文行边界对齐 <code>offset</code> 无损续读</li>
+        <li><code>cep_bridge.py</code> 零侵入鸭子类型接入陪伴小屋 <code>understanding.web</code> / <code>models.search</code> 槽位</li>
+        <li>提供 <code>web.fetch_article</code> 服务、7 项安全配置热更新与清空缓存动作，零密钥与白名单泄露</li>
+        <li><code>core/</code> 与 <code>cep_bridge.py</code> 完全解耦 AstrBot 框架，支持全量离线单元测试</li>
+        <li>全仓库零内置 <code>logging</code> 依赖，通过 <code>core/logger.py</code> 注入 <code>astrbot.api.logger</code> 满足插件市场规范</li>
+      </ul>
+    </div>
+  </div>
+</body>
+</html>

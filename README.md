@@ -1,49 +1,60 @@
 # 网页正文抓取 (`astrbot_plugin_web_fetch`)
 
-> 高可用、严格防 SSRF、支持国内外代理分流与长文分页续读的 AstrBot v4 独立网页正文抓取插件。
+> 当前版本 **0.3.0** ｜ 适配 **AstrBot >= 4.16** ｜ **MIT License**
 >
-> *A lightweight, SSRF-hardened, proxy-aware 3-tier web fetch & Markdown extraction plugin for AstrBot v4, featuring lossless offset pagination and strict anti-bot compliance.*
+> 高可用、严格防 SSRF、支持国内外代理分流、长文无损分页续读与可选 CEP v2 陪伴小屋联动的 AstrBot v4 独立网页正文抓取插件。
+>
+> *A lightweight, SSRF-hardened, proxy-aware 3-tier web fetch & Markdown extraction plugin for AstrBot v4, featuring lossless offset pagination, strict anti-bot compliance, and optional CEP v2 Companion Cottage integration.*
+
+---
+
+## 架构总览
+
+![astrbot_plugin_web_fetch 系统架构](docs/architecture.png)
 
 ---
 
 ## 核心特性
 
-- **极简单一工具**：只向大模型暴露一个低噪声工具 `web_fetch(url, max_chars, offset, render_js)`，最小化系统提示词 Token 开销。
+- **极简单一工具**：只向大模型暴露一个低噪声工具 `web_fetch(url, max_chars, offset, render_js)`，最小化系统提示词与 Tool Schema Token 开销。
 - **纵深 SSRF 安全防护（`core/security.py`）**：
-  - 仅允许 `http://` 与 `https://`，拒绝 `file://`、`ftp://`、`gopher://`、`data:` 等危险协议与 URL 内嵌账号密码；
-  - 拦截环回地址（`127.0.0.0/8`、`::1`）、RFC 1918 私网（`10/8`、`172.16/12`、`192.168/16`）、链路本地与云元数据地址（`169.254.169.254`、`fe80::/10`）、IPv6 ULA（`fc00::/7`）、CGNAT（`100.64/10`）、IPv4-mapped/6to4/NAT64 IPv6，以及八进制/十六进制/整数混淆 IP（如 `2130706433`、`0x7f000001`、`127.1`）；
-  - 请求前强制 DNS 解析校验，且采用**手动逐跳重定向循环**，在每一次 `301/302/307/308` 跳转与无头浏览器子请求路由前重新执行完整 SSRF 校验；
+  - 仅允许 `http://` 与 `https://`，拒绝 `file://`、`ftp://`、`gopher://`、`data:` 等危险协议、反斜杠非法主机名与 URL 内嵌账号密码；
+  - 拦截环回地址（`127.0.0.0/8`、`::1`）、RFC 1918 私网（`10/8`、`172.16/12`、`192.168/16`）、链路本地与云元数据地址（`169.254.169.254`、`fe80::/10`）、IPv6 ULA（`fc00::/7`）、CGNAT（`100.64/10`）、IPv4-mapped/6to4/Teredo/NAT64 IPv6，以及八进制/十六进制/整数混淆 IP（如 `2130706433`、`0x7f000001`、`127.1`）；
+  - 直连通道采用 **`_SSRFPinnedNetworkBackend`** 绑定预校验公网 IP 建连，根除 DNS 重绑定 TOCTOU 窗口，并采用**手动逐跳重定向循环**，在每一次 `301/302/303/307/308` 跳转与无头浏览器全路由子请求前重新执行完整 SSRF 校验；
   - 支持域名白名单与黑名单（黑名单优先级高于白名单）。
-- **三层高可用抓取流水线（`core/fetcher.py`）**：
-  1. **Tier 1（极速异步直抓 + 代理分流）**：复用异步 `httpx` 连接池，自动按「直连域名列表」区分国内直连与海外代理，流式体积保护防内存溢出，并经由 `trafilatura`（可选）→ `BeautifulSoup4 + markdownify` → Python 标准库 `html.parser` 三级无 C 编译依赖提取引擎输出纯净 Markdown。
-  2. **Tier 2（Tavily Extract 云端兜底，可选）**：当 Tier 1 遇连接超时、空壳页或非验证码访问受限时自动回退；若插件未单独填密钥，可**零重复配置自动复用** AstrBot 核心已配置的 `websearch_tavily_key`（支持多 Key 轮换）。
-  3. **Tier 3（无头 Playwright SPA 兜底，可选）**：**仅**当页面为纯前端 JS 渲染空壳（如 `<div id="root"></div>`）或调用方显式指定 `render_js=true` 时按需启动；自动屏蔽图片、字体、音视频与样式表，显著加速并压低内存占用，每次请求结束后立即关闭浏览器释放全部内存。
-- **合规反爬与人机验证边界**：自动识别 Cloudflare Turnstile / Managed Challenge、reCAPTCHA、hCaptcha、Altcha、GeeTest 与登录墙；触发后立即中止并向模型返回清晰坦诚的中文说明，**绝不尝试破解、等待或绕过任何验证码**（同时避免对正文底部带有评论框验证码的正常文章误判）。
+- **三层高可用抓取流水线（`core/fetcher.py` & `core/extractor.py`）**：
+  1. **Tier 1（极速异步直抓 + 智能代理分流）**：复用异步 `httpx` 连接池（支持 HTTP/2 与 `Accept: text/markdown` 原生直出），自动按「直连域名列表」区分国内直连与海外代理，流式体积限流防内存溢出；正文解码与提取通过 `asyncio.to_thread` 卸载至工作线程防止阻塞主事件循环，完整保留微信公众号 `#js_content`（`visibility: hidden`）等前端解锁正文容器，并经由 `trafilatura`（可选）→ `BeautifulSoup4 + markdownify` → Python 标准库 `html.parser` 三级无 C 编译依赖引擎输出纯净 Markdown。
+  2. **Tier 2（Tavily Extract 多 Key 云端兜底，可选）**：当 Tier 1 遇连接超时、空壳页或非验证码访问受限时自动回退；若插件未单独填密钥，可**零重复配置自动复用** AstrBot 核心已配置的 `websearch_tavily_key`，遇到 `401/403/429/432/433` 时自动轮换下一把 Key，并对云端返回内容同样执行人机验证复检。
+  3. **Tier 3（无头 Playwright SPA 兜底，可选）**：**仅**当页面为纯前端 JS 渲染空壳（如 `<div id="root"></div>`）或调用方显式指定 `render_js=true` 时按需启动；自动屏蔽图片、字体、音视频与样式表，执行全路由 SSRF 拦截并在结束后立即关闭浏览器释放全部内存；若当前环境未安装 Playwright 或浏览器启动失败，自动优雅降级至 Tier 1/2 并附带清晰中文提示。
+- **合规反爬与人机验证边界**：自动识别 Cloudflare Turnstile / Managed Challenge、reCAPTCHA、hCaptcha、Altcha、PerimeterX、DataDome、GeeTest 与登录墙；触发后立即中止并向模型返回清晰坦诚的中文说明，**绝不尝试破解、等待或绕过任何验证码**（同时避免对正文底部带有评论框验证码的正常文章误判）。
 - **短时 LRU 缓存与无损分页续读（`core/pagination.py`）**：按规范化 URL（忽略 `#fragment`、默认端口与大小写差异）缓存已提取正文；长文自动在换行边界附近对齐切分并返回精确的 `offset`，续读零遗漏、零重复、毫秒级命中缓存。
+- **内置重复抓页工具静态去重（`main.py`）**：可选开启 `suppress_redundant_builtin_fetch_tools = true`，在 `on_llm_request` 中确定性移除 `deepseek_fetch_web_page` 等重复内置读页工具，同时完整保留 `web_search_deepseek` 联网搜索与 KV-Cache 稳定前缀。
+- **可选 CEP v2 陪伴小屋联动（`cep_bridge.py`）**：零侵入鸭子类型接入「我会永远陪着你」（`astrbot_plugin_private_companion`）的 `understanding.web` / `models.search` 能力面板与 `web.fetch_article` 服务；支持 7 项安全配置热更新与一键清空缓存，绝不暴露代理凭据、Tavily 密钥或域名黑白名单；未安装陪伴插件时自动静默跳过，零额外依赖。
+- **零内置 `logging` 注入式日志架构（`core/logger.py`）**：`core/` 与 `cep_bridge.py` 保持完全脱离 AstrBot 框架，同时由 `main.py` 注入 `astrbot.api.logger`（独立测试退回 `NULL_LOGGER`），全仓库零 `import logging` / `logging.getLogger`，符合插件市场静态审核规范。
 
 ---
 
-## 架构流程
+## 目录结构
 
-```mermaid
-flowchart TD
-    A["LLM 调用 web_fetch(url, max_chars, offset, render_js)"] --> B["SSRF 与域名黑白名单校验 (core/security.py)"]
-    B -->|"命中内网/非法协议/黑名单"| ERR["返回清晰中文拒绝说明"]
-    B -->|"校验通过"| C{"短时 TTL LRU 缓存命中?"}
-    C -->|"命中"| PAGE["无损 offset 分页切片 + 中文续读提示"]
-    C -->|"未命中"| T1["Tier 1: 代理分流 httpx 流式抓取 + 逐跳重定向 SSRF 校验"]
-    T1 --> CH{"检测验证码 / Cloudflare / 登录墙"}
-    CH -->|"命中人机验证/登录墙"| STOP["立即中止并如实回报（绝不绕过）"]
-    CH -->|"正常响应"| EX{"正文充足还是纯 JS SPA 空壳?"}
-    EX -->|"静态正文充足"| SAVE["写入缓存"] --> PAGE
-    EX -->|"网络失败 / 空壳 SPA"| T2{"已启用 Tavily 兜底且有 Key?"}
-    T2 -->|"成功提取"| SAVE
-    T2 -->|"未启用或未成功"| T3{"属于 SPA 空壳 且已启用 Playwright?"}
-    T3 -->|"是"| PW["Tier 3: 无头 Playwright（拦截图片/字体/媒体 + 路由 SSRF 防护）"]
-    PW --> CH2{"渲染后检测验证码"}
-    CH2 -->|"命中"| STOP
-    CH2 -->|"正常正文"| SAVE
-    T3 -->|"否"| FAIL["返回清晰失败摘要"]
+```text
+astrbot_plugin_web_fetch/
+├── main.py                  # AstrBot v4 唯一框架入口（web_fetch 工具、静态去重与生命周期）
+├── cep_bridge.py            # 独立 MIT-safe CEP v2 能力面板与 web.fetch_article 服务桥接
+├── metadata.yaml            # 插件元数据
+├── _conf_schema.json        # AstrBot WebUI 中文配置表单
+├── CHANGELOG.md             # 版本更新日志
+├── docs/
+│   ├── architecture.png     # 高清系统架构图
+│   └── architecture.html    # 架构图矢量源码
+├── core/                    # 100% 脱离 AstrBot 框架的核心模块
+│   ├── config.py            # 强类型配置解析、非有限数钳制与核心 Tavily Key 自动复用
+│   ├── errors.py            # 结构化中文异常体系（SSRF / 验证码 / 不支持类型 / 抓取失败）
+│   ├── extractor.py         # HTML→Markdown 提取、编码纠偏、微信 #js_content 与挑战检测
+│   ├── fetcher.py           # 三层抓取流水线、DNS-Pinning 传输层、多 Key 轮换与 Playwright 兜底
+│   ├── logger.py            # 依赖注入日志接口（LoggerLike / NullLogger）
+│   ├── pagination.py        # 规范化 URL TTL/LRU 缓存与无损 offset 分页切片
+│   └── security.py          # SSRF 纵深校验、混淆 IP 解析与域名黑白名单
+└── tests/                   # 全量自动化单元测试与合规护栏套件
 ```
 
 ---
@@ -53,7 +64,7 @@ flowchart TD
 1. 将本插件目录 `astrbot_plugin_web_fetch` 放入 AstrBot 插件目录（如 `data/plugins/astrbot_plugin_web_fetch`），或通过 AstrBot 管理后台从 Git 仓库安装。
 2. 依赖均为纯 Python 轻量包（`httpx`、`beautifulsoup4`、`markdownify`），无需任何 C/Rust 编译环境；AstrBot v4 运行环境默认已自带。
 3. 如需启用 **Tier 3 无头浏览器 SPA 兜底**，确保环境中已安装 `playwright` 及 Chromium 内核（例如已配置 `PLAYWRIGHT_BROWSERS_PATH` 或运行 `playwright install chromium`）。
-4. 重载插件并在 AstrBot WebUI「插件配置 → 网页正文抓取」中按需调整参数。
+4. 重载插件并在 AstrBot WebUI「插件配置 → 网页正文抓取」中按需调整参数（若已安装陪伴插件，也可在陪伴小屋能力面板直接调节 7 项安全参数并查看实时状态）。
 
 ---
 
@@ -61,7 +72,7 @@ flowchart TD
 
 | 配置项 | 中文名称 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | 启用网页正文抓取 | `true` | 关闭后隐藏 `web_fetch` 工具 |
+| `enabled` | 启用网页正文抓取 | `true` | 关闭后隐藏 `web_fetch` 工具与 CEP 服务 |
 | `proxy_url` | 代理服务器地址 | `""` | 如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`，留空则直连/跟随环境变量 |
 | `proxy_bypass_domains` | 直连域名列表（不走代理） | `[".cn", "bilibili.com", ...]` | 命中列表域名及其子域名时绕过代理直接连接 |
 | `timeout_sec` | 默认抓取超时（秒） | `15.0` | 单次 HTTP / Tavily 请求超时（2–120 秒） |
@@ -123,7 +134,7 @@ flowchart TD
 
 ## 开发与测试
 
-所有核心模块（`core/`）完全解耦 AstrBot 框架，可直接运行自动化测试：
+所有核心模块（`core/` 与 `cep_bridge.py`）完全解耦 AstrBot 框架，可直接运行自动化测试：
 
 ```powershell
 pytest -v
@@ -134,7 +145,9 @@ pytest -v
 - `tests/test_extractor.py`：HTML→Markdown 提取（BS4 与 stdlib 回退）、GBK 编码纠偏、SPA 空壳检测、验证码/登录墙检测与防误判
 - `tests/test_pagination.py`：URL 规范化、TTL/LRU 淘汰、无损多页拼接与中文进度提示
 - `tests/test_fetcher.py`：代理分流、重定向 SSRF 拦截、流式体积限制、验证码即时中止、Tier 1→2→3 降级链路
-- `tests/test_plugin.py`：配置严格解析、主机密钥复用、AstrBot v4 生命周期不变量与 `FunctionTool` 校验
+- `tests/test_v020_upgrades.py`：微信公众号 `#js_content` 正文保留、缺 Playwright 优雅降级、工作线程卸载、Tavily `432/433` 多 Key 轮换、原生 Markdown/HTTP2 与内置工具防冲突
+- `tests/test_cep_bridge.py`：MIT-safe 零框架导入边界、CEP v2 能力面板状态与 7 项热更新、零密钥脱敏、`web.fetch_article` 服务硬拦截与端到端生命周期
+- `tests/test_plugin.py`：配置严格解析、主机密钥复用、AstrBot v4 生命周期不变量、注入式日志与插件市场静态合规校验
 
 ---
 

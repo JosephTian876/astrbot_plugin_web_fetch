@@ -6,7 +6,6 @@ import asyncio
 from contextvars import ContextVar
 import importlib
 import importlib.util
-import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -23,6 +22,7 @@ from .errors import (
     SecurityBlockedError,
     UnsupportedContentError,
 )
+from .logger import NULL_LOGGER, LoggerLike
 from .extractor import (
     ChallengeDetection,
     ExtractedDocument,
@@ -52,8 +52,6 @@ from .security import (
     normalize_hostname,
     parse_ip_literal,
 )
-
-logger = logging.getLogger(__name__)
 
 TAVILY_EXTRACT_ENDPOINT = "https://api.tavily.com/extract"
 
@@ -331,9 +329,11 @@ class WebFetchService:
         playwright_runner: PlaywrightRunner | None = None,
         inner_network_backend: httpcore.AsyncNetworkBackend | None = None,
         clock: Callable[[], float] = time.monotonic,
+        logger: LoggerLike | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock
+        self._logger: LoggerLike = logger if logger is not None else NULL_LOGGER
         self._dns_resolver = dns_resolver
         self._inner_network_backend = inner_network_backend
         self._guard = URLSecurityGuard(
@@ -507,7 +507,7 @@ class WebFetchService:
                     render_js_notice = (
                         "无头浏览器（Playwright）当前不可用或启动失败，已自动降级为 HTTP / 云端抓取，动态 JS 渲染内容可能不完整。"
                     )
-                    logger.warning(
+                    self._logger.warning(
                         "[web_fetch] render_js=true 时 Playwright 不可用，降级为 Tier 1/2：%s",
                         exc,
                     )
@@ -692,7 +692,7 @@ class WebFetchService:
                 # Current URL already passed SSRF validation; if a site drops
                 # non-browser HTTP preflight handshakes, let Playwright attempt
                 # the validated URL directly.
-                logger.debug(
+                self._logger.debug(
                     "[web_fetch] Playwright 预检跳过（%s）：%s",
                     type(exc).__name__,
                     current_url,
@@ -1072,7 +1072,7 @@ class WebFetchService:
                                     req_url, via_proxy=req_via_proxy
                                 )
                             except SecurityBlockedError:
-                                logger.warning(
+                                self._logger.warning(
                                     "[web_fetch] Playwright SSRF 路由拦截：%s", req_url
                                 )
                                 await getattr(route, "abort")("blockedbyclient")

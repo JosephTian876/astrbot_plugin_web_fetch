@@ -19,7 +19,6 @@ import asyncio
 import hashlib
 import importlib.util
 import json
-import logging
 import math
 import re
 from collections.abc import Mapping
@@ -37,6 +36,7 @@ if __package__:
         UnsupportedContentError,
         WebFetchError,
     )
+    from .core.logger import NULL_LOGGER, LoggerLike
     from .core.pagination import slice_content
 else:
     from core import fetcher as _fetcher_mod
@@ -48,6 +48,7 @@ else:
         UnsupportedContentError,
         WebFetchError,
     )
+    from core.logger import NULL_LOGGER, LoggerLike
     from core.pagination import slice_content
 
 __all__ = [
@@ -64,8 +65,6 @@ __all__ = [
     "find_companion_extension_api",
     "WebFetchCepBridge",
 ]
-
-logger = logging.getLogger(__name__)
 
 COMPANION_PLUGIN_ID = "astrbot_plugin_private_companion"
 PLUGIN_ID = "astrbot_plugin_web_fetch"
@@ -283,8 +282,9 @@ def _parse_bounded_float_param(
 class WebFetchCepBridge:
     """Manages CEP v2 capability panel and ``web.fetch_article`` provider lifecycle."""
 
-    def __init__(self, plugin: Any) -> None:
+    def __init__(self, plugin: Any, *, logger: LoggerLike | None = None) -> None:
         self._plugin = plugin
+        self._logger: LoggerLike = logger if logger is not None else NULL_LOGGER
         self._api: Any | None = None
         self._panel_token: Any | None = None
         self._service_token: Any | None = None
@@ -359,7 +359,7 @@ class WebFetchCepBridge:
                 )
                 registered_any = registered_any or (self._panel_token is not None)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("[web_fetch] CEP 能力面板注册跳过：%r", exc)
+                self._logger.debug("[web_fetch] CEP 能力面板注册跳过：%r", exc)
                 self._panel_token = None
 
         if supports_services and self._service_token is None:
@@ -378,7 +378,7 @@ class WebFetchCepBridge:
                 )
                 registered_any = registered_any or (self._service_token is not None)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("[web_fetch] CEP 服务提供方注册跳过：%r", exc)
+                self._logger.debug("[web_fetch] CEP 服务提供方注册跳过：%r", exc)
                 self._service_token = None
 
         if self._panel_token is not None or self._service_token is not None:
@@ -407,7 +407,7 @@ class WebFetchCepBridge:
                 try:
                     unreg_panel(panel_token)
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("[web_fetch] 注销 CEP 能力面板失败（已忽略）：%r", exc)
+                    self._logger.debug("[web_fetch] 注销 CEP 能力面板失败（已忽略）：%r", exc)
 
         if service_token is not None:
             unreg_service = getattr(api, "unregister_service_provider", None)
@@ -415,7 +415,7 @@ class WebFetchCepBridge:
                 try:
                     unreg_service(service_token)
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("[web_fetch] 注销 CEP 服务提供方失败（已忽略）：%r", exc)
+                    self._logger.debug("[web_fetch] 注销 CEP 服务提供方失败（已忽略）：%r", exc)
 
     # ------------------------------------------------------------------
     # Liveness callbacks (fast, strict bool)
@@ -842,7 +842,7 @@ class WebFetchCepBridge:
                         config_obj[key] = prev_val
                 except Exception:  # noqa: BLE001
                     pass
-            logger.warning("[web_fetch] 保存快捷配置失败：%r", exc)
+            self._logger.warning("[web_fetch] 保存快捷配置失败：%r", exc)
             return {
                 "ok": False,
                 "error": "save_failed",
@@ -1025,7 +1025,7 @@ class WebFetchCepBridge:
                 "reason": str(exc.user_message or type(exc).__name__)[:200],
             }
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[web_fetch] CEP fetch_article 异常：%r", exc)
+            self._logger.debug("[web_fetch] CEP fetch_article 异常：%r", exc)
             return {
                 "ok": False,
                 "status": "error",

@@ -128,7 +128,7 @@ def _read_plugin_version() -> str:
     global _CACHED_PLUGIN_VERSION
     if _CACHED_PLUGIN_VERSION is not None:
         return _CACHED_PLUGIN_VERSION
-    version = "0.2.0"
+    version = "0.3.0"
     try:
         meta_path = Path(__file__).resolve().parent / "metadata.yaml"
         if meta_path.is_file():

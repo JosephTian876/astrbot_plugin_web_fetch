@@ -24,6 +24,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 
+from .cep_bridge import WebFetchCepBridge
 from .core.config import Settings, parse_bool, parse_settings, validate_settings
 from .core.errors import WebFetchError
 from .core.fetcher import WebFetchService
@@ -105,9 +106,11 @@ class WebFetchPlugin(Star):
     ) -> None:
         super().__init__(context)
         self.config = config
+        self._terminated: bool = False
         host_config = self._read_host_config()
         self.settings: Settings = parse_settings(config, host_config=host_config)
         self.service: WebFetchService = WebFetchService(self.settings)
+        self._cep_bridge: WebFetchCepBridge = WebFetchCepBridge(self)
 
     def _read_host_config(self) -> Any:
         """Read AstrBot core config safely to auto-reuse websearch_tavily_key."""
@@ -120,11 +123,13 @@ class WebFetchPlugin(Star):
         return None
 
     async def initialize(self) -> None:
-        """插件加载后校验配置并规范化工具 schema。"""
+        """插件加载后校验配置、规范化工具 schema 并尝试挂载 CEP v2 能力桥接。"""
+        self._terminated = False
         for warning in validate_settings(self.settings):
             astrbot_logger.warning("[web_fetch] 配置提醒：%s", warning)
 
         self._configure_registered_tool()
+        self._cep_bridge.attach_from_context(self.context)
 
         if not self.settings.enabled:
             astrbot_logger.info("[web_fetch] 插件已在配置中停用，已隐藏 web_fetch 工具。")
@@ -139,6 +144,68 @@ class WebFetchPlugin(Star):
             self.settings.tavily_key_source,
             self.settings.playwright_fallback_enabled,
         )
+
+    def on_companion_cep_ready(self, extension_api: Any) -> bool:
+        """Zero-polling CEP v2 hook invoked by host on startup or hot-reload."""
+        if self._terminated:
+            return False
+        return self._cep_bridge.attach(extension_api)
+
+    async def apply_runtime_settings(self) -> Settings:
+        """Hot-refresh Settings, WebFetchService, and llm_tools active state."""
+        old_settings = self.settings
+        old_service = self.service
+        host_config = self._read_host_config()
+        new_settings = parse_settings(self.config, host_config=host_config)
+
+        # Preserve any externally injected (non-owned) test/runtime hooks while
+        # rebuilding owned HTTP pools & TTL cache cleanly for updated settings.
+        direct_client = (
+            None
+            if getattr(old_service, "_owns_direct_client", True)
+            else getattr(old_service, "_direct_client", None)
+        )
+        proxy_client = (
+            None
+            if getattr(old_service, "_owns_proxy_client", True)
+            else getattr(old_service, "_proxy_client", None)
+        )
+        new_service = WebFetchService(
+            new_settings,
+            dns_resolver=old_service._dns_resolver,
+            direct_client=direct_client,
+            proxy_client=proxy_client,
+            playwright_runner=old_service._playwright_runner,
+            inner_network_backend=old_service._inner_network_backend,
+            clock=old_service._clock,
+        )
+
+        # Carry over unexpired cache entries only when cache policy is unchanged.
+        if (
+            new_settings.cache_ttl_sec == old_settings.cache_ttl_sec
+            and new_settings.cache_max_entries == old_settings.cache_max_entries
+            and new_settings.cache_ttl_sec > 0
+            and new_settings.cache_max_entries > 0
+        ):
+            now = old_service._clock()
+            for key, (expires_at, doc) in list(old_service.cache._entries.items()):
+                if now < expires_at:
+                    new_service.cache._entries[key] = (expires_at, doc)
+
+        self.settings = new_settings
+        self.service = new_service
+        self._configure_registered_tool()
+
+        try:
+            await old_service.aclose()
+        except Exception as exc:  # noqa: BLE001
+            astrbot_logger.debug("[web_fetch] 热刷新释放旧 HTTP 客户端失败（已忽略）：%r", exc)
+
+        return new_settings
+
+    async def _cep_fetch_article(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Delegate CEP v2 ``web.fetch_article`` requests to the standalone bridge."""
+        return await self._cep_bridge.fetch_article(request)
 
     def _configure_registered_tool(self) -> None:
         """Apply explicit required=['url'] schema and enabled flag on the registered tool."""
@@ -157,7 +224,12 @@ class WebFetchPlugin(Star):
         tool.active = bool(self.settings.enabled)
 
     async def terminate(self) -> None:
-        """插件卸载或重载时优雅释放 HTTP 连接池与缓存。"""
+        """插件卸载或重载时注销 CEP v2 注册并优雅释放 HTTP 连接池与缓存。"""
+        self._terminated = True
+        try:
+            self._cep_bridge.detach()
+        except Exception as exc:  # noqa: BLE001
+            astrbot_logger.warning("[web_fetch] 注销 CEP v2 桥接时出错（已忽略）：%r", exc)
         try:
             await self.service.aclose()
         except Exception as exc:  # noqa: BLE001

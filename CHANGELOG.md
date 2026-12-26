@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.4.0
+
+### 新增与修复
+- **兼容 Clash / Mihomo TUN 虚拟网卡（Fake-IP）模式（`allow_tun_fake_ip`）**：
+  - 新增布尔配置项 `allow_tun_fake_ip`（默认 `false`），当用户开启系统级 TUN 虚拟网卡且未填写 `proxy_url` 时，允许公网 FQDN 解析出的 `198.18.0.0/15` 虚拟地址通过 `URLSecurityGuard` 与 `_SSRFPinnedNetworkBackend`；
+  - 始终严格拦截明文 IP（含 `198.18.0.1`）、单标签内网主机名、回环地址、RFC 1918 局域网私网、链路本地/云元数据及混合 DNS 响应，并在默认关闭状态下命中 `198.18.0.0/15` 时返回明确的中文自救提示。
+- **Tier 1 流式下载整体墙钟超时护栏**：为重定向与流式正文下载增加总时长上限（默认 `max(timeout_sec * 2, 20s)`），防止慢速滴灌服务器无限挂起连接。
+- **非验证码登录墙温和接力提示**：区分纯登录墙与人机验证码提示文案；遇到非验证码登录墙时温和提醒如环境已安装授权 `bsk_browser` 等已登录浏览器工具可由其打开查看，遇到验证码仍严格遵循绝不绕过底线。
+- **热更新优雅排空与非阻塞保存**：`apply_runtime_settings()` 释放旧连接池前支持等待在途抓取排空（`aclose_graceful`）；CEP `update_settings()` 将 `save_config()` 卸载至 `asyncio.to_thread`；CEP `web.fetch_article` 支持可选 `offset` 分页参数并适度放宽超时上限至 `18s/35s`。
+- **插件市场合规加固与发版瘦身**：新增 `.gitattributes` 排除 `docs/architecture.*` 与 `tests/`，并将 AST 零 `logging` / 零 `__del__` / 零生产 `print()` 门禁扩展至包含 `tests/` 在内的全仓 `.py` 文件。
+
 ## 0.3.0
 
 ### 新增

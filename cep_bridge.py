@@ -84,9 +84,9 @@ PANEL_ICON = "globe"
 PANEL_PRIORITY = 60
 PANEL_CONFIG_ROUTE = "/#/extension/plugins"
 SERVICE_PRIORITY = 60
-SERVICE_DEFAULT_TIMEOUT_SEC = 12.0
+SERVICE_DEFAULT_TIMEOUT_SEC = 18.0
 SERVICE_MIN_TIMEOUT_SEC = 2.0
-SERVICE_MAX_TIMEOUT_SEC = 25.0
+SERVICE_MAX_TIMEOUT_SEC = 35.0
 SERVICE_MIN_MAX_CHARS = 200
 SERVICE_HARD_MAX_CHARS_CAP = 24000
 
@@ -108,6 +108,7 @@ SAFE_SETTING_KEYS: frozenset[str] = frozenset(
 FORBIDDEN_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "proxy_url",
+        "allow_tun_fake_ip",
         "tavily_api_key",
         "allowed_domains",
         "blocked_domains",
@@ -127,7 +128,7 @@ def _read_plugin_version() -> str:
     global _CACHED_PLUGIN_VERSION
     if _CACHED_PLUGIN_VERSION is not None:
         return _CACHED_PLUGIN_VERSION
-    version = "0.3.0"
+    version = "0.4.0"
     try:
         meta_path = Path(__file__).resolve().parent / "metadata.yaml"
         if meta_path.is_file():
@@ -677,8 +678,13 @@ class WebFetchCepBridge:
         else:
             pw_badge = {"label": "SPA 渲染: 未启用", "tone": "neutral"}
 
+        ssrf_label = (
+            "SSRF 拦截: 已开启（TUN 兼容）"
+            if settings.allow_tun_fake_ip
+            else "SSRF 拦截: 已开启"
+        )
         badges: list[dict[str, str]] = [
-            {"label": "SSRF 拦截: 已开启", "tone": "ok"},
+            {"label": ssrf_label, "tone": "ok"},
             proxy_badge,
             tavily_badge,
             pw_badge,
@@ -830,7 +836,7 @@ class WebFetchCepBridge:
                 config_obj[key] = val
             save_fn = getattr(config_obj, "save_config", None)
             if callable(save_fn):
-                save_fn()
+                await asyncio.to_thread(save_fn)
         except Exception as exc:  # noqa: BLE001
             # Roll back mutated keys so memory stays consistent with disk.
             for key, prev_val in previous.items():
@@ -1037,7 +1043,17 @@ class WebFetchCepBridge:
                 "reason": type(exc).__name__,
             }
 
-        page = slice_content(doc.content, offset=0, max_chars=effective_max_chars)
+        effective_offset = _parse_bounded_int_param(
+            request.get("offset"),
+            default=0,
+            minimum=0,
+            maximum=10_000_000,
+        )
+        page = slice_content(
+            doc.content,
+            offset=effective_offset,
+            max_chars=effective_max_chars,
+        )
         content = page.text.strip()
         title = str(doc.title or "").strip()
         final_url = str(doc.final_url or url).strip()
@@ -1052,6 +1068,10 @@ class WebFetchCepBridge:
                 "final_url": final_url,
                 "source_tier": source_tier,
                 "from_cache": bool(from_cache),
+                "offset": page.start_index,
+                "total_chars": page.total_chars,
+                "has_more": page.has_more,
+                "next_offset": page.next_offset,
                 "reason": "",
             }
         if title:
@@ -1063,6 +1083,10 @@ class WebFetchCepBridge:
                 "final_url": final_url,
                 "source_tier": source_tier,
                 "from_cache": bool(from_cache),
+                "offset": page.start_index,
+                "total_chars": page.total_chars,
+                "has_more": page.has_more,
+                "next_offset": page.next_offset,
                 "reason": "empty_content",
             }
         return {

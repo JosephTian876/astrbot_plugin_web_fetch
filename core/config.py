@@ -122,8 +122,10 @@ class Settings:
 
     enabled: bool = True
     proxy_url: str = ""
+    allow_tun_fake_ip: bool = False
     proxy_bypass_domains: tuple[str, ...] = DEFAULT_PROXY_BYPASS_DOMAINS
     timeout_sec: float = 15.0
+    stream_timeout_sec: float = 0.0
     default_max_chars: int = 8000
     hard_max_chars: int = 24000
     max_download_bytes: int = 5 * 1024 * 1024
@@ -154,6 +156,7 @@ def parse_settings(
 
     raw_proxy = cfg.get("proxy_url", "")
     proxy_url = raw_proxy.strip() if isinstance(raw_proxy, str) else ""
+    allow_tun_fake_ip = parse_bool(cfg.get("allow_tun_fake_ip"), False)
 
     if "proxy_bypass_domains" in cfg:
         proxy_bypass_domains = parse_domain_list(cfg.get("proxy_bypass_domains"), ())
@@ -210,6 +213,7 @@ def parse_settings(
     return Settings(
         enabled=enabled,
         proxy_url=proxy_url,
+        allow_tun_fake_ip=allow_tun_fake_ip,
         proxy_bypass_domains=proxy_bypass_domains,
         timeout_sec=timeout_sec,
         default_max_chars=default_max_chars,

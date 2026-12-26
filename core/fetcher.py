@@ -181,8 +181,10 @@ class _SSRFPinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         *,
         dns_resolver: DNSResolver,
         inner: httpcore.AsyncNetworkBackend | None = None,
+        allow_tun_fake_ip: bool = False,
     ) -> None:
         self._dns_resolver = dns_resolver
+        self._allow_tun_fake_ip = bool(allow_tun_fake_ip)
         if inner is not None:
             self._inner = inner
         else:
@@ -224,8 +226,13 @@ class _SSRFPinnedNetworkBackend(httpcore.AsyncNetworkBackend):
                     )
                 candidate_ips = tuple(resolved)
 
+        is_fqdn_host = (parse_ip_literal(norm_host) is None) and ("." in norm_host)
+        allow_fake_ip = self._allow_tun_fake_ip and is_fqdn_host
         for ip_str in candidate_ips:
-            blocked, reason = is_ip_blocked(ip_str, allow_benchmark_fake_ip=False)
+            blocked, reason = is_ip_blocked(
+                ip_str,
+                allow_benchmark_fake_ip=allow_fake_ip,
+            )
             if blocked:
                 raise SecurityBlockedError(
                     f"拒绝访问：连接层 SSRF 校验拦截了受限 IP 地址 — {reason}。",
@@ -274,6 +281,7 @@ class _SSRFPinnedHTTPTransport(httpx.AsyncHTTPTransport):
         trust_env: bool = False,
         http2: bool = _HTTP2_AVAILABLE,
         inner_backend: httpcore.AsyncNetworkBackend | None = None,
+        allow_tun_fake_ip: bool = False,
     ) -> None:
         super().__init__(limits=limits, trust_env=trust_env, http2=http2)
         ssl_context = httpx.create_ssl_context(verify=True, trust_env=trust_env)
@@ -282,6 +290,7 @@ class _SSRFPinnedHTTPTransport(httpx.AsyncHTTPTransport):
         pinned_backend = _SSRFPinnedNetworkBackend(
             dns_resolver=dns_resolver,
             inner=inner_backend,
+            allow_tun_fake_ip=allow_tun_fake_ip,
         )
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
@@ -340,6 +349,7 @@ class WebFetchService:
             allowed_domains=settings.allowed_domains,
             blocked_domains=settings.blocked_domains,
             dns_resolver=dns_resolver,
+            allow_tun_fake_ip=settings.allow_tun_fake_ip,
         )
         self._cache = TTLLRUCache(
             max_entries=settings.cache_max_entries,
@@ -354,6 +364,8 @@ class WebFetchService:
         self._playwright_semaphore = asyncio.Semaphore(
             max(1, settings.playwright_max_concurrency)
         )
+        self._in_flight: int = 0
+        self._drain_event: asyncio.Event | None = None
 
     @property
     def settings(self) -> Settings:
@@ -399,6 +411,7 @@ class WebFetchService:
                 trust_env=trust_env,
                 http2=_HTTP2_AVAILABLE,
                 inner_backend=self._inner_network_backend,
+                allow_tun_fake_ip=self._settings.allow_tun_fake_ip,
             )
             self._direct_client = httpx.AsyncClient(
                 transport=transport,
@@ -419,6 +432,34 @@ class WebFetchService:
         if self._owns_proxy_client and self._proxy_client is not None:
             await self._proxy_client.aclose()
             self._proxy_client = None
+
+    async def aclose_graceful(self, *, drain_timeout_sec: float = 5.0) -> None:
+        """Wait briefly for active in-flight fetches to drain before closing HTTP pools."""
+        if self._in_flight > 0:
+            if self._drain_event is None:
+                self._drain_event = asyncio.Event()
+            if self._in_flight > 0:
+                try:
+                    await asyncio.wait_for(
+                        self._drain_event.wait(),
+                        timeout=max(0.05, float(drain_timeout_sec)),
+                    )
+                except asyncio.TimeoutError:
+                    self._logger.debug(
+                        "[web_fetch] 等待在途抓取排空超时（剩余=%d），执行强制关闭旧连接池。",
+                        self._in_flight,
+                    )
+        await self.aclose()
+
+    def _stream_wall_timeout_sec(self) -> float:
+        """Overall wall-clock timeout budget for Tier 1 redirect + streaming download."""
+        override = float(self._settings.stream_timeout_sec)
+        if override > 0:
+            return override
+        base = float(self._settings.timeout_sec)
+        if base >= 2.0:
+            return max(base * 2.0, 20.0)
+        return max(0.05, base * 2.0)
 
     async def fetch_formatted(
         self,
@@ -461,6 +502,21 @@ class WebFetchService:
         render_js: bool = False,
     ) -> tuple[CachedDocument, bool]:
         """Execute SSRF check, cache lookup, and the 3-tier fetch cascade."""
+        self._in_flight += 1
+        try:
+            return await self._fetch_document_inner(url, render_js=render_js)
+        finally:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self._in_flight == 0 and self._drain_event is not None:
+                self._drain_event.set()
+
+    async def _fetch_document_inner(
+        self,
+        url: str,
+        *,
+        render_js: bool = False,
+    ) -> tuple[CachedDocument, bool]:
+        """Internal implementation of ``fetch_document`` tracked for graceful drain."""
         # Always validate syntax & domain policy first (even before checking cache!).
         precheck = self._guard.validate_syntax_and_policy(url)
         normalized_key_url = normalize_cache_url(precheck.url)
@@ -703,15 +759,21 @@ class WebFetchService:
                     _PINNED_DNS_TARGETS.reset(pin_token)
 
     async def _fetch_tier1_httpx(self, start_url: str) -> _Tier1Outcome:
-        current_url = start_url
-        used_proxy = False
-        hops = 0
+        state: dict[str, Any] = {
+            "current_url": start_url,
+            "used_proxy": False,
+        }
+        wall_timeout = self._stream_wall_timeout_sec()
 
-        try:
+        async def _download_with_redirects() -> (
+            _Tier1Outcome | tuple[int, str, str | None, bytes, bool, dict[str, str]]
+        ):
+            hops = 0
             while True:
+                current_url = str(state["current_url"])
                 syntax = self._guard.validate_syntax_and_policy(current_url)
                 via_proxy = self.should_use_proxy(syntax.hostname)
-                used_proxy = via_proxy
+                state["used_proxy"] = via_proxy
                 validated = await self._guard.validate_for_request(
                     current_url, via_proxy=via_proxy
                 )
@@ -743,7 +805,7 @@ class WebFetchService:
                                     error_reason=f"重定向次数超过上限（{self._settings.max_redirects} 次）",
                                     allow_fallback=False,
                                 )
-                            current_url = urljoin(current_url, location)
+                            state["current_url"] = urljoin(current_url, location)
                             continue
 
                         media_type, header_charset = parse_media_type(
@@ -757,27 +819,61 @@ class WebFetchService:
                                 content_type=media_type,
                             )
 
-                        raw_bytes, download_truncated = await self._read_bounded_stream(response)
+                        raw_bytes, download_truncated = await self._read_bounded_stream(
+                            response
+                        )
                         headers_dict = dict(response.headers)
-                        break
+                        return (
+                            status,
+                            media_type,
+                            header_charset,
+                            raw_bytes,
+                            download_truncated,
+                            headers_dict,
+                        )
                 finally:
                     if pin_token is not None:
                         _PINNED_DNS_TARGETS.reset(pin_token)
 
+        try:
+            download_result = await asyncio.wait_for(
+                _download_with_redirects(),
+                timeout=wall_timeout,
+            )
         except (SecurityBlockedError, UnsupportedContentError, ChallengeBlockedError):
             raise
+        except asyncio.TimeoutError:
+            return _Tier1Outcome(
+                final_url=str(state["current_url"]),
+                error_reason=f"流式下载总耗时超时（{wall_timeout:g}s）",
+                allow_fallback=True,
+            )
         except httpx.TimeoutException as exc:
             return _Tier1Outcome(
-                final_url=current_url,
+                final_url=str(state["current_url"]),
                 error_reason=f"请求超时（{self._settings.timeout_sec:g}s）：{exc}",
                 allow_fallback=True,
             )
         except httpx.HTTPError as exc:
             return _Tier1Outcome(
-                final_url=current_url,
+                final_url=str(state["current_url"]),
                 error_reason=f"网络请求失败（{type(exc).__name__}）：{exc}",
                 allow_fallback=True,
             )
+
+        if isinstance(download_result, _Tier1Outcome):
+            return download_result
+
+        (
+            status,
+            media_type,
+            header_charset,
+            raw_bytes,
+            download_truncated,
+            headers_dict,
+        ) = download_result
+        current_url = str(state["current_url"])
+        used_proxy = bool(state["used_proxy"])
 
         extracted, challenge, is_spa = await asyncio.to_thread(
             _process_tier1_response_sync,

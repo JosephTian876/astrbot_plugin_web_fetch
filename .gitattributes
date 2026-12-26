@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.png binary
+
+# 发版归档瘦身：排除非运行时架构图源码、高清大图与测试目录
+docs/architecture.html export-ignore
+docs/architecture.png export-ignore
+tests/ export-ignore

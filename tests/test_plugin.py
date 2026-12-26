@@ -135,13 +135,18 @@ def _load_plugin_main_module(root_dir: str):
 
 
 def test_astrbot_cloud_logging_and_static_compliance() -> None:
-    """Enforce AstrBot Cloud static checks: ZERO stdlib logging, print(), or __del__."""
-    prod_files = [
-        PLUGIN_ROOT / "main.py",
-        PLUGIN_ROOT / "cep_bridge.py",
-        *sorted((PLUGIN_ROOT / "core").glob("*.py")),
-    ]
-    for file_path in prod_files:
+    """Enforce AstrBot Cloud full-repo static checks: ZERO stdlib logging, __del__, or prod print()."""
+    skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+    all_py_files = sorted(
+        path
+        for path in PLUGIN_ROOT.rglob("*.py")
+        if not any(part in skip_dirs for part in path.parts)
+    )
+    assert all_py_files
+
+    for file_path in all_py_files:
+        rel_parts = file_path.relative_to(PLUGIN_ROOT).parts
+        is_test = "tests" in rel_parts
         tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -154,8 +159,16 @@ def test_astrbot_cloud_logging_and_static_compliance() -> None:
                 assert mod != "logging" and not mod.startswith("logging."), (
                     f"Forbidden stdlib logging import in {file_path}:{node.lineno}"
                 )
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "logging"
+            ):
+                raise AssertionError(
+                    f"Forbidden logging.{node.attr} usage in {file_path}:{node.lineno}"
+                )
             elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name):
+                if not is_test and isinstance(node.func, ast.Name):
                     assert node.func.id != "print", (
                         f"Forbidden print() call in {file_path}:{node.lineno}"
                     )
@@ -163,10 +176,21 @@ def test_astrbot_cloud_logging_and_static_compliance() -> None:
                     assert node.func.attr != "getLogger", (
                         f"Forbidden getLogger() call in {file_path}:{node.lineno}"
                     )
+                fn_name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                if fn_name in {"import_module", "__import__"}:
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            assert arg.value != "logging" and not arg.value.startswith(
+                                "logging."
+                            ), f"Forbidden dynamic logging import in {file_path}:{node.lineno}"
             elif isinstance(node, ast.FunctionDef):
                 assert node.name != "__del__", (
                     f"Forbidden __del__ method in {file_path}:{node.lineno}"
                 )
+
+    gitattributes = (PLUGIN_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "docs/architecture.png export-ignore" in gitattributes
+    assert "tests/ export-ignore" in gitattributes
 
 
 async def test_astrbot_v4_plugin_invariants_and_end_to_end_tool_call() -> None:

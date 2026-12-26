@@ -259,10 +259,12 @@ class URLSecurityGuard:
         allowed_domains: tuple[str, ...] = (),
         blocked_domains: tuple[str, ...] = (),
         dns_resolver: DNSResolver = default_dns_resolver,
+        allow_tun_fake_ip: bool = False,
     ) -> None:
         self._allowed_domains = allowed_domains
         self._blocked_domains = blocked_domains
         self._dns_resolver = dns_resolver
+        self._allow_tun_fake_ip = bool(allow_tun_fake_ip)
 
     def validate_syntax_and_policy(self, raw_url: str) -> ValidatedURL:
         """Synchronously validate URL syntax, scheme, credentials, domain policy, and IP literals."""
@@ -447,14 +449,31 @@ class URLSecurityGuard:
                     reason_code="dns_invalid_ip",
                 ) from exc
 
-            # Even when via_proxy=True, loopback / RFC1918 / link-local / ULA /
-            # CGNAT / multicast are ALWAYS blocked. Only Clash/TUN Fake-IP
-            # (198.18.0.0/15) on a proxied public FQDN is tolerated.
+            # Even when via_proxy=True or allow_tun_fake_ip=True, loopback /
+            # RFC1918 / link-local / ULA / CGNAT / multicast are ALWAYS blocked.
+            # Only Clash/Mihomo TUN Fake-IP (198.18.0.0/15) resolved from a
+            # public FQDN (never an IP literal or single-label intranet host)
+            # is tolerated when proxied or explicitly opted into TUN mode.
+            allow_fake_ip = is_fqdn and (via_proxy or self._allow_tun_fake_ip)
             blocked, reason = is_ip_blocked(
                 parsed_ip,
-                allow_benchmark_fake_ip=(via_proxy and is_fqdn),
+                allow_benchmark_fake_ip=allow_fake_ip,
             )
             if blocked:
+                if (
+                    is_fqdn
+                    and isinstance(parsed_ip, ipaddress.IPv4Address)
+                    and parsed_ip in _BENCHMARK_NETWORK
+                    and not via_proxy
+                    and not self._allow_tun_fake_ip
+                ):
+                    raise SecurityBlockedError(
+                        f"拒绝访问：域名 {validated.hostname} 解析到受限保留网段 — {reason}。"
+                        "若本机正在使用 Clash / Mihomo 等 TUN 虚拟网卡（Fake-IP）模式，"
+                        "请在插件配置中填写 proxy_url 或开启 allow_tun_fake_ip（兼容 TUN 虚拟网卡模式）。",
+                        url=validated.url,
+                        reason_code="blocked_dns_ip",
+                    )
                 raise SecurityBlockedError(
                     f"拒绝访问：域名 {validated.hostname} 解析到受限内网/保留地址 — {reason}。",
                     url=validated.url,

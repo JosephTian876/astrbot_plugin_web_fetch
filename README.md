@@ -1,6 +1,6 @@
 # 网页正文抓取 (`astrbot_plugin_web_fetch`)
 
-> 当前版本 **0.3.0** ｜ 适配 **AstrBot >= 4.16** ｜ **MIT License**
+> 当前版本 **0.4.0** ｜ 适配 **AstrBot >= 4.16** ｜ **MIT License**
 >
 > 高可用、严格防 SSRF、支持国内外代理分流、长文无损分页续读与可选 CEP v2 陪伴小屋联动的 AstrBot v4 独立网页正文抓取插件。
 >
@@ -74,6 +74,7 @@ astrbot_plugin_web_fetch/
 | --- | --- | --- | --- |
 | `enabled` | 启用网页正文抓取 | `true` | 关闭后隐藏 `web_fetch` 工具与 CEP 服务 |
 | `proxy_url` | 代理服务器地址 | `""` | 如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:7890`，留空则直连/跟随环境变量 |
+| `allow_tun_fake_ip` | 兼容 Clash/Mihomo TUN 虚拟网卡（Fake-IP）模式 | `false` | 本机开启全局 TUN 且未填 `proxy_url` 时开启，仅放行公网域名解析出的 `198.18.0.0/15`，不削弱本机/局域网/明文 IP 的 SSRF 防护 |
 | `proxy_bypass_domains` | 直连域名列表（不走代理） | `[".cn", "bilibili.com", ...]` | 命中列表域名及其子域名时绕过代理直接连接 |
 | `timeout_sec` | 默认抓取超时（秒） | `15.0` | 单次 HTTP / Tavily 请求超时（2–120 秒） |
 | `default_max_chars` | 单页返回字符上限 | `8000` | 单次调用默认返回的最大字符数 |

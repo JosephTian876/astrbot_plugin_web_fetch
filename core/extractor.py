@@ -410,13 +410,23 @@ def detect_challenge(
 
 def format_challenge_notice(url: str, detection: ChallengeDetection) -> str:
     """Return a clear, honest Chinese explanation when a page is challenge-gated."""
+    if detection.challenge_type == "login_wall":
+        return (
+            "⚠️ 无法自动读取该网页（目标页面需要登录）\n"
+            f"- 链接：{url}\n"
+            f"- 检测类型：{detection.label}\n"
+            f"- 详情：{detection.detail}\n"
+            "- 说明：本插件定位为无状态公网只读抓取工具，不会绕过账号认证或读取隐私登录态。\n"
+            "- 建议：可在浏览器中自行登录后查看；若当前环境已安装并授权 `bsk_browser` 等已登录浏览器工具，"
+            "也可以交由该工具打开需要登录态的页面（如同时遇到人机验证码仍需人工完成）。"
+        )
     return (
-        "⚠️ 无法自动读取该网页（触发人机验证或需要登录）\n"
+        "⚠️ 无法自动读取该网页（触发人机验证或反爬校验）\n"
         f"- 链接：{url}\n"
         f"- 检测类型：{detection.label}\n"
         f"- 详情：{detection.detail}\n"
         "- 说明：本插件遵循合规访问边界，不会尝试破解、点击或绕过验证码与反爬校验。\n"
-        "- 建议：请在浏览器中自行打开完成验证/登录，或在授权范围内使用支持已登录浏览器的工具查看。"
+        "- 建议：请在浏览器中自行打开完成验证，或在授权范围内通过人工确认后查看。"
     )
 
 

@@ -202,7 +202,7 @@ class WebFetchPlugin(Star):
         self._configure_registered_tool()
 
         try:
-            await old_service.aclose()
+            await old_service.aclose_graceful()
         except Exception as exc:  # noqa: BLE001
             astrbot_logger.debug("[web_fetch] 热刷新释放旧 HTTP 客户端失败（已忽略）：%r", exc)
 
